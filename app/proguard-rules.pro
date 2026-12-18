@@ -1,0 +1,2 @@
+-keep class com.vcrexx.module.VCRexxHook { *; }
+-keep class com.vcrexx.module.VCRexxApp { *; }

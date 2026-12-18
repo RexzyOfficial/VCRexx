@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">VCRexx</string>
+    <string name="module_desc">Real-time low-latency voice changer DSP for WhatsApp, TikTok Live, and VoIP/gaming open mic.</string>
+</resources>
