@@ -463,12 +463,17 @@ static void try_hook_audioclient(void * /*handle*/) {
         return;
     }
     int count = 0;
-    uintptr_t sr_off = find_elf_sym_offset(lib_path, "_ZNK7android11AudioRecord13getSampleRateEv");
+    uintptr_t sr_off = find_elf_sym_offset(lib_path, "_ZNK7android11AudioRecord16getHalSampleRateEv");
+    const char *sr_name = "getHalSampleRate";
+    if (sr_off == 0) {
+        sr_off = find_elf_sym_offset(lib_path, "_ZNK7android11AudioRecord13getSampleRateEv");
+        sr_name = "getSampleRate";
+    }
     if (sr_off != 0) {
         fn_get_sample_rate = reinterpret_cast<GetSampleRateFn>(base + sr_off);
-        LOGI("Resolved AudioRecord::getSampleRate at %p (off=0x%zx)", (void *)fn_get_sample_rate, (size_t)sr_off);
+        LOGI("Resolved AudioRecord::%s at %p (off=0x%zx)", sr_name, (void *)fn_get_sample_rate, (size_t)sr_off);
     } else {
-        LOGW("AudioRecord::getSampleRate not found, using stable 16kHz fallback");
+        LOGW("AudioRecord sample rate getter not found, using stable 16kHz fallback");
     }
     if (hook_elf_sym(base, lib_path, sym_read, (void *)hooked_read, (void **)&orig_read, "read")) count++;
     if (hook_elf_sym(base, lib_path, sym_obt_ts, (void *)hooked_obtain_ts, (void **)&orig_obtain_ts, "obtainBuffer(ts)")) count++;
