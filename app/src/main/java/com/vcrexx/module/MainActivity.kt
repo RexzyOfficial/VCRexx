@@ -29,6 +29,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import java.util.Locale
 import kotlin.concurrent.thread
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
@@ -74,6 +75,32 @@ class MainActivity : AppCompatActivity() {
         setStroke(dp(1), Color.parseColor("#30363D"))
     }
 
+    private fun makeCard(title: String? = null): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg()
+            setPadding(dp(16), dp(14), dp(16), dp(16))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) }
+        }
+        if (title != null) {
+            val h = TextView(this).apply {
+                text = title
+                textSize = 13f
+                setTextColor(Color.parseColor("#00D4AA"))
+                paint.isFakeBoldText = true
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4) }
+            }
+            card.addView(h)
+        }
+        return card
+    }
+
     private fun buildUi(): ScrollView {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0D1117"))
@@ -91,7 +118,7 @@ class MainActivity : AppCompatActivity() {
             paint.isFakeBoldText = true
         }
         val subtitle = TextView(this).apply {
-            text = "Real-time DSP Voice Changer • libxposed API 102"
+            text = "PSOLA Voice Changer • libxposed API 102"
             textSize = 13f
             setTextColor(Color.parseColor("#8B949E"))
         }
@@ -142,7 +169,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(20); bottomMargin = dp(8) }
+            ).apply { topMargin = dp(18); bottomMargin = dp(8) }
         }
         root.addView(presetHeader)
 
@@ -153,47 +180,84 @@ class MainActivity : AppCompatActivity() {
         hScroll.addView(presetRow)
         root.addView(hScroll)
 
-        // DSP Sliders card
-        val dspCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardBg()
-            setPadding(dp(16), dp(14), dp(16), dp(16))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(18) }
-        }
-        dspCard.addView(makeSliderRow("pitch", "Pitch", 0, 150) { p ->
-            val v = 0.5f + (p / 100f)
-            currentConfig = currentConfig.copy(pitch = v, preset = "custom")
+        // Card 1: Karakter Vokal (Pitch, Formant, HPF)
+        val vocalCard = makeCard("KARAKTER VOKAL")
+        vocalCard.addView(makeSliderRow("pitch", "Pitch", 60, 220) { p ->
+            val v = p / 100f
+            currentConfig = currentConfig.copy(pitch = v, preset = "custom", flatten = false)
             saveAndLabel("pitch", "Pitch: %.2fx".format(Locale.US, v))
         })
-        dspCard.addView(makeSliderRow("tone", "Tone / Formant EQ", 0, 200) { p ->
-            val v = (p - 100) / 100f
-            currentConfig = currentConfig.copy(tone = v, preset = "custom")
-            saveAndLabel("tone", "Tone: %+.2f".format(Locale.US, v))
+        vocalCard.addView(makeSliderRow("formant", "Formant", 0, 120) { p ->
+            val st = (p - 60) / 10f
+            currentConfig = currentConfig.copy(formantSt = st, preset = "custom")
+            saveAndLabel(
+                "formant",
+                "Formant: %+.1f st (%.2fx)".format(Locale.US, st, currentConfig.formantRatio)
+            )
         })
-        dspCard.addView(makeSliderRow("robot", "Robot Mix", 0, 100) { p ->
+        vocalCard.addView(makeSliderRow("hpf", "HPF", 70, 180) { p ->
+            val hz = p.toFloat()
+            currentConfig = currentConfig.copy(hpfHz = hz, preset = "custom")
+            saveAndLabel("hpf", "HPF: $p Hz")
+        })
+        root.addView(vocalCard)
+
+        // Card 2: EQ Vokal (Chest, Presence, Air — step 0.25 dB, -6..+6 dB)
+        val eqCard = makeCard("EQ VOKAL")
+        eqCard.addView(makeSliderRow("chest", "Chest (210 Hz)", 0, 48) { p ->
+            val db = (p - 24) * 0.25f
+            currentConfig = currentConfig.copy(chestDb = db, preset = "custom")
+            saveAndLabel("chest", "Chest (210 Hz): %+.2f dB".format(Locale.US, db))
+        })
+        eqCard.addView(makeSliderRow("pres", "Presence (2.3 kHz)", 0, 48) { p ->
+            val db = (p - 24) * 0.25f
+            currentConfig = currentConfig.copy(presDb = db, preset = "custom")
+            saveAndLabel("pres", "Presence (2.3 kHz): %+.2f dB".format(Locale.US, db))
+        })
+        eqCard.addView(makeSliderRow("air", "Air (4.4 kHz)", 0, 48) { p ->
+            val db = (p - 24) * 0.25f
+            currentConfig = currentConfig.copy(airDb = db, preset = "custom")
+            saveAndLabel("air", "Air (4.4 kHz): %+.2f dB".format(Locale.US, db))
+        })
+        root.addView(eqCard)
+
+        // Card 3: Gain & Gate (Input Pre, Makeup Post before limiter, Noise Gate dBFS)
+        val gainCard = makeCard("GAIN & GATE")
+        gainCard.addView(makeSliderRow("gain", "Input Gain (Pre)", 50, 200) { p ->
+            val v = p / 100f
+            currentConfig = currentConfig.copy(gain = v, preset = "custom")
+            saveAndLabel("gain", "Input Gain (Pre): %.2fx".format(Locale.US, v))
+        })
+        gainCard.addView(makeSliderRow("makeup", "Makeup Gain (Post)", 50, 200) { p ->
+            val v = p / 100f
+            currentConfig = currentConfig.copy(makeupGain = v, preset = "custom")
+            saveAndLabel("makeup", "Makeup Gain (Post): %.2fx".format(Locale.US, v))
+        })
+        gainCard.addView(makeSliderRow("gate", "Noise Gate", 0, 30) { p ->
+            val db = -60f + p.toFloat()
+            currentConfig = currentConfig.copy(noiseGateDb = db, preset = "custom")
+            saveAndLabel("gate", "Noise Gate: %.0f dBFS".format(Locale.US, db))
+        })
+        root.addView(gainCard)
+
+        // Card 4: Efek
+        val fxCard = makeCard("EFEK")
+        fxCard.addView(makeSliderRow("robot", "Robot Mix", 0, 100) { p ->
             val v = p / 100f
             currentConfig = currentConfig.copy(robotMix = v, preset = "custom")
-            saveAndLabel("robot", "Robot: $p%")
+            saveAndLabel("robot", "Robot Mix: $p%")
         })
-        dspCard.addView(makeSliderRow("radio", "Radio Filter", 0, 100) { p ->
+        fxCard.addView(makeSliderRow("radio", "Radio Filter", 0, 100) { p ->
             val v = p / 100f
             currentConfig = currentConfig.copy(radioMix = v, preset = "custom")
-            saveAndLabel("radio", "Radio: $p%")
+            saveAndLabel("radio", "Radio Filter: $p%")
         })
-        dspCard.addView(makeSliderRow("echo", "Echo / Delay", 0, 100) { p ->
+        fxCard.addView(makeSliderRow("echo", "Echo / Delay", 0, 100) { p ->
             val v = p / 100f
             currentConfig = currentConfig.copy(echoMix = v, preset = "custom")
-            saveAndLabel("echo", "Echo: $p%")
+            saveAndLabel("echo", "Echo / Delay: $p%")
         })
-        dspCard.addView(makeSliderRow("gain", "Mic Gain", 0, 200) { p ->
-            val v = 0.5f + (p / 100f)
-            currentConfig = currentConfig.copy(gain = v, preset = "custom")
-            saveAndLabel("gain", "Gain: %.2fx".format(Locale.US, v))
-        })
-        root.addView(dspCard)
+        root.addView(fxCard)
 
         // Action buttons
         val overlayBtn = Button(this).apply {
@@ -227,7 +291,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(micTestBtn)
 
         val note = TextView(this).apply {
-            text = "Tips: Aktifkan VCRexx di Vector -> centang scope WhatsApp, TikTok, Discord, atau game yang mau dipakai -> Force Stop app target lalu buka lagi."
+            text = "Tips: Input Gain mengatur level mic sebelum Gate/PSOLA. Makeup Gain mengatur volume output tepat sebelum limiter. Untuk hasil akurat, tes langsung di VN WhatsApp (Tes Mic Lokal masih memakai engine Kotlin lama)."
             textSize = 12f
             setTextColor(Color.parseColor("#8B949E"))
             layoutParams = LinearLayout.LayoutParams(
@@ -294,26 +358,47 @@ class MainActivity : AppCompatActivity() {
 
     private fun syncUiFromConfig() {
         masterSwitch.isChecked = currentConfig.enabled
-        sliders["pitch"]?.progress = ((currentConfig.pitch - 0.5f) * 100f).toInt().coerceIn(0, 150)
+
+        sliders["pitch"]?.progress = ((currentConfig.pitch * 100f).roundToInt() - 60).coerceIn(0, 160)
         sliderLabels["pitch"]?.text = "Pitch: %.2fx".format(Locale.US, currentConfig.pitch)
 
-        sliders["tone"]?.progress = ((currentConfig.tone * 100f) + 100f).toInt().coerceIn(0, 200)
-        sliderLabels["tone"]?.text = "Tone: %+.2f".format(Locale.US, currentConfig.tone)
+        sliders["formant"]?.progress = ((currentConfig.formantSt * 10f).roundToInt() + 60).coerceIn(0, 120)
+        sliderLabels["formant"]?.text = "Formant: %+.1f st (%.2fx)".format(
+            Locale.US, currentConfig.formantSt, currentConfig.formantRatio
+        )
 
-        val rPct = (currentConfig.robotMix * 100f).toInt().coerceIn(0, 100)
+        sliders["hpf"]?.progress = (currentConfig.hpfHz.roundToInt() - 70).coerceIn(0, 110)
+        sliderLabels["hpf"]?.text = "HPF: ${currentConfig.hpfHz.roundToInt()} Hz"
+
+        sliders["chest"]?.progress = ((currentConfig.chestDb / 0.25f).roundToInt() + 24).coerceIn(0, 48)
+        sliderLabels["chest"]?.text = "Chest (210 Hz): %+.2f dB".format(Locale.US, currentConfig.chestDb)
+
+        sliders["pres"]?.progress = ((currentConfig.presDb / 0.25f).roundToInt() + 24).coerceIn(0, 48)
+        sliderLabels["pres"]?.text = "Presence (2.3 kHz): %+.2f dB".format(Locale.US, currentConfig.presDb)
+
+        sliders["air"]?.progress = ((currentConfig.airDb / 0.25f).roundToInt() + 24).coerceIn(0, 48)
+        sliderLabels["air"]?.text = "Air (4.4 kHz): %+.2f dB".format(Locale.US, currentConfig.airDb)
+
+        sliders["gain"]?.progress = ((currentConfig.gain * 100f).roundToInt() - 50).coerceIn(0, 150)
+        sliderLabels["gain"]?.text = "Input Gain (Pre): %.2fx".format(Locale.US, currentConfig.gain)
+
+        sliders["makeup"]?.progress = ((currentConfig.makeupGain * 100f).roundToInt() - 50).coerceIn(0, 150)
+        sliderLabels["makeup"]?.text = "Makeup Gain (Post): %.2fx".format(Locale.US, currentConfig.makeupGain)
+
+        sliders["gate"]?.progress = (currentConfig.noiseGateDb + 60f).roundToInt().coerceIn(0, 30)
+        sliderLabels["gate"]?.text = "Noise Gate: %.0f dBFS".format(Locale.US, currentConfig.noiseGateDb)
+
+        val rPct = (currentConfig.robotMix * 100f).roundToInt().coerceIn(0, 100)
         sliders["robot"]?.progress = rPct
-        sliderLabels["robot"]?.text = "Robot: $rPct%"
+        sliderLabels["robot"]?.text = "Robot Mix: $rPct%"
 
-        val radPct = (currentConfig.radioMix * 100f).toInt().coerceIn(0, 100)
+        val radPct = (currentConfig.radioMix * 100f).roundToInt().coerceIn(0, 100)
         sliders["radio"]?.progress = radPct
-        sliderLabels["radio"]?.text = "Radio: $radPct%"
+        sliderLabels["radio"]?.text = "Radio Filter: $radPct%"
 
-        val ePct = (currentConfig.echoMix * 100f).toInt().coerceIn(0, 100)
+        val ePct = (currentConfig.echoMix * 100f).roundToInt().coerceIn(0, 100)
         sliders["echo"]?.progress = ePct
-        sliderLabels["echo"]?.text = "Echo: $ePct%"
-
-        sliders["gain"]?.progress = ((currentConfig.gain - 0.5f) * 100f).toInt().coerceIn(0, 200)
-        sliderLabels["gain"]?.text = "Gain: %.2fx".format(Locale.US, currentConfig.gain)
+        sliderLabels["echo"]?.text = "Echo / Delay: $ePct%"
 
         rebuildPresets()
     }
@@ -336,17 +421,7 @@ class MainActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { marginEnd = dp(8) }
                 setOnClickListener {
-                    currentConfig = VoiceConfig(
-                        enabled = true,
-                        preset = preset.id,
-                        pitch = preset.pitch,
-                        tone = preset.tone,
-                        robotMix = preset.robotMix,
-                        radioMix = preset.radioMix,
-                        echoMix = preset.echoMix,
-                        gain = preset.gain,
-                        noiseGate = preset.noiseGate
-                    )
+                    currentConfig = VoiceConfig.fromPreset(preset, enabled = true)
                     VCRexxApp.instance.saveConfig(currentConfig)
                     syncUiFromConfig()
                 }

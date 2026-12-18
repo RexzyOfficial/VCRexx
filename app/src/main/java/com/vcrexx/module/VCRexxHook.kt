@@ -30,13 +30,19 @@ class VCRexxHook : XposedModule() {
     private external fun nativeUpdateConfig(
         enabled: Boolean,
         pitch: Float,
-        tone: Float,
+        formantSt: Float,
+        hpfHz: Float,
+        chestDb: Float,
+        presDb: Float,
+        airDb: Float,
         robot: Float,
         radio: Float,
         echo: Float,
-        gain: Float,
-        gate: Float,
-        flatten: Boolean
+        inputGain: Float,
+        makeupGain: Float,
+        gateAbsMin: Float,
+        flatten: Boolean,
+        flatHz: Float
     )
 
     private external fun nativeIsHooked(): Boolean
@@ -50,9 +56,21 @@ class VCRexxHook : XposedModule() {
         if (!nativeLoaded) return
         runCatching {
             nativeUpdateConfig(
-                cfg.enabled, cfg.pitch, cfg.tone,
-                cfg.robotMix, cfg.radioMix, cfg.echoMix,
-                cfg.gain, cfg.noiseGate, cfg.isFlatten
+                cfg.enabled,
+                cfg.pitch,
+                cfg.formantSt,
+                cfg.hpfHz,
+                cfg.chestDb,
+                cfg.presDb,
+                cfg.airDb,
+                cfg.robotMix,
+                cfg.radioMix,
+                cfg.echoMix,
+                cfg.gain,
+                cfg.makeupGain,
+                cfg.noiseGate,
+                cfg.isFlatten,
+                cfg.flatHz
             )
         }
     }
@@ -110,7 +128,12 @@ class VCRexxHook : XposedModule() {
                 }
                 prefListener = listener
                 prefs.registerOnSharedPreferenceChangeListener(listener)
-                logBoth(Log.INFO, "RemotePrefs bound! enabled=${currentConfig.enabled} preset=${currentConfig.preset} pitch=${currentConfig.pitch} flatten=${currentConfig.isFlatten}")
+                logBoth(
+                    Log.INFO,
+                    "RemotePrefs bound! enabled=${currentConfig.enabled} preset=${currentConfig.preset} " +
+                        "pitch=${currentConfig.pitch} fmt=${currentConfig.formantSt}st " +
+                        "in=${currentConfig.gain} mk=${currentConfig.makeupGain} gateDb=${currentConfig.noiseGateDb}"
+                )
             } catch (t: Throwable) {
                 logBoth(Log.WARN, "Failed to bind remote prefs: ${t.message}")
             }

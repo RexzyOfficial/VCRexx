@@ -46,13 +46,19 @@ static std::atomic<bool> g_logged_obtain2{false};
 // Live DSP params synced from Kotlin RemotePrefs via JNI
 static std::atomic<bool> g_enabled{false};
 static std::atomic<float> g_pitch{1.0f};
-static std::atomic<float> g_tone{0.0f};
+static std::atomic<float> g_formant_st{0.0f};
+static std::atomic<float> g_hpf_hz{95.0f};
+static std::atomic<float> g_chest_db{0.0f};
+static std::atomic<float> g_pres_db{0.0f};
+static std::atomic<float> g_air_db{0.0f};
 static std::atomic<float> g_robot{0.0f};
 static std::atomic<float> g_radio{0.0f};
 static std::atomic<float> g_echo{0.0f};
 static std::atomic<float> g_gain{1.0f};
-static std::atomic<float> g_gate{0.002f};
+static std::atomic<float> g_makeup{1.0f};
+static std::atomic<float> g_gate{0.0025f};
 static std::atomic<bool> g_flatten{false};
+static std::atomic<float> g_flat_hz{115.0f};
 
 static thread_local bool t_in_dsp = false;
 
@@ -87,10 +93,15 @@ struct PeakingEq {
 // Static DSP instances (ZERO heap allocation inside audio callback)
 static std::mutex g_dsp_mutex;
 static float g_cur_sr = 0.f;
-static float g_last_tone = 999.f;
+static float g_last_formant = 999.f;
+static float g_last_hpf = -1.f;
+static float g_last_chest = 999.f;
+static float g_last_pres = 999.f;
+static float g_last_air = 999.f;
 static float g_last_gate = -1.f;
 static float g_last_pitch = -1.f;
 static bool g_last_flatten = false;
+static float g_last_flat_hz = -1.f;
 
 static vcx::VoiceGate g_voice_gate;
 static vcx::PsolaShifter g_psola;
@@ -108,6 +119,7 @@ static float g_echo_buf[ECHO_BUF_SIZE] = {0};
 static int g_echo_w = 0;
 static double g_mod_phase = 0.0;
 static float g_gain_smooth = 1.0f;
+static float g_makeup_smooth = 1.0f;
 
 static constexpr int MAX_BLOCK = 2048;
 static float g_work[MAX_BLOCK];
@@ -120,7 +132,10 @@ static inline float soft_limit(float x) {
     return (x >= 0.f) ? comp : -comp;
 }
 
-static void init_or_update_dsp(float sr, float pitch, float tone, float gate_min, bool flatten) {
+static void init_or_update_dsp(
+        float sr, float pitch, float formant_st, float hpf_hz,
+        float chest_db, float pres_db, float air_db,
+        float gate_min, bool flatten, float flat_hz) {
     if (std::fabs(sr - g_cur_sr) > 1.f) {
         g_cur_sr = sr;
         vcx::VoiceGate::Config gc;
@@ -135,7 +150,8 @@ static void init_or_update_dsp(float sr, float pitch, float tone, float gate_min
         g_voice_gate.init(sr, gc);
         g_psola.init(sr, 85.f, 300.f);
         g_hpf_in.reset();
-        g_lpf_anti.reset();
+        float lpf_hz = std::fmin(0.44f * sr, (sr > 24000.f) ? 9500.f : 7000.f);
+        g_lpf_anti.lowpass(sr, lpf_hz, 0.7071f);
         g_eq_chest.reset();
         g_eq_pres.reset();
         g_eq_air.reset();
@@ -143,11 +159,16 @@ static void init_or_update_dsp(float sr, float pitch, float tone, float gate_min
         g_radio_lp.lowpass(sr, 2850.f, 0.9f);
         std::memset(g_echo_buf, 0, sizeof(g_echo_buf));
         g_echo_w = 0;
-        g_last_tone = 999.f;
+        g_last_formant = 999.f;
+        g_last_hpf = -1.f;
+        g_last_chest = 999.f;
+        g_last_pres = 999.f;
+        g_last_air = 999.f;
         g_last_gate = gate_min;
         g_last_pitch = -1.f;
+        g_last_flat_hz = -1.f;
         LOGI("Initialized PSOLA DSP for sr=%.0f Hz (latency=%d samples)", sr, g_psola.latencySamples());
-    } else if (std::fabs(gate_min - g_last_gate) > 0.0005f) {
+    } else if (std::fabs(gate_min - g_last_gate) > 0.0001f) {
         g_last_gate = gate_min;
         vcx::VoiceGate::Config gc;
         gc.absMin = gate_min;
@@ -161,35 +182,33 @@ static void init_or_update_dsp(float sr, float pitch, float tone, float gate_min
         g_voice_gate.init(sr, gc);
     }
 
-    if (std::fabs(tone - g_last_tone) > 0.01f ||
-        std::fabs(pitch - g_last_pitch) > 0.01f ||
-        flatten != g_last_flatten) {
-        g_last_tone = tone;
+    if (std::fabs(formant_st - g_last_formant) > 0.01f ||
+        std::fabs(pitch - g_last_pitch) > 0.005f ||
+        flatten != g_last_flatten ||
+        std::fabs(flat_hz - g_last_flat_hz) > 0.5f) {
+        g_last_formant = formant_st;
         g_last_pitch = pitch;
         g_last_flatten = flatten;
+        g_last_flat_hz = flat_hz;
+        float rf = std::pow(2.0f, formant_st / 12.0f);
+        g_psola.setParams(pitch, rf, flatten ? 1.0f : 0.0f, flat_hz);
+    }
 
-        // Formant ratio: tone -1..+1 => +-6 semitones
-        float rf = vcx::toneToFormant(tone);
-        g_psola.setParams(pitch, rf, flatten ? 1.0f : 0.0f, flatten ? 115.0f : 105.0f);
-
-        // Adaptive HPF: gentler cuts so female/anime keep natural warmth
-        float hpf_hz = 95.f;
-        if (tone <= -0.25f) hpf_hz = 80.f;
-        else if (tone >= 0.46f) hpf_hz = 125.f;
-        else if (tone >= 0.35f) hpf_hz = 135.f;
-        if (flatten) hpf_hz = 95.f;
+    if (std::fabs(hpf_hz - g_last_hpf) > 0.5f) {
+        g_last_hpf = hpf_hz;
         g_hpf_in.highpass(sr, hpf_hz, 0.7071f);
+    }
 
-        // Gentle HF smoothing LPF
-        float lpf_hz = std::fmin(0.44f * sr, (sr > 24000.f) ? 9500.f : 7000.f);
-        g_lpf_anti.lowpass(sr, lpf_hz, 0.7071f);
-
-        // Tuned EQ bank (natural warmth, less harsh sibilance)
-        float chest_db = flatten ? 0.3f : (tone >= 0.f ? -tone * 4.6f : -tone * 5.4f);
-        float pres_db  = flatten ? 1.5f : (tone >= 0.f ? tone * 2.5f : -tone * 2.14f);
-        float air_db   = flatten ? 0.4f : (tone >= 0.2f ? tone * 1.0f : 0.f);
+    if (std::fabs(chest_db - g_last_chest) > 0.05f) {
+        g_last_chest = chest_db;
         g_eq_chest.set(sr, 210.f, 1.1f, chest_db);
+    }
+    if (std::fabs(pres_db - g_last_pres) > 0.05f) {
+        g_last_pres = pres_db;
         g_eq_pres.set(sr, 2300.f, 1.0f, pres_db);
+    }
+    if (std::fabs(air_db - g_last_air) > 0.05f) {
+        g_last_air = air_db;
         g_eq_air.set(sr, 4400.f, 1.2f, air_db);
     }
 }
@@ -202,18 +221,24 @@ static void process_pcm16_buffer(void *buffer, size_t byte_count, float real_sr)
 
     int16_t *pcm = static_cast<int16_t *>(buffer);
     size_t total = byte_count / 2;
-    float pitch = g_pitch.load(std::memory_order_relaxed);
-    float tone  = g_tone.load(std::memory_order_relaxed);
-    float robot = std::min(g_robot.load(std::memory_order_relaxed), 0.25f); // capped for clarity
-    float radio = g_radio.load(std::memory_order_relaxed);
-    float echo  = g_echo.load(std::memory_order_relaxed);
-    float gain  = g_gain.load(std::memory_order_relaxed);
-    float gate  = g_gate.load(std::memory_order_relaxed);
-    bool flat   = g_flatten.load(std::memory_order_relaxed);
-    float sr    = (real_sr >= 8000.f && real_sr <= 48000.f) ? real_sr : 16000.0f;
+    float pitch      = g_pitch.load(std::memory_order_relaxed);
+    float formant_st = g_formant_st.load(std::memory_order_relaxed);
+    float hpf_hz     = g_hpf_hz.load(std::memory_order_relaxed);
+    float chest_db   = g_chest_db.load(std::memory_order_relaxed);
+    float pres_db    = g_pres_db.load(std::memory_order_relaxed);
+    float air_db     = g_air_db.load(std::memory_order_relaxed);
+    float robot      = std::min(g_robot.load(std::memory_order_relaxed), 0.25f); // capped for clarity
+    float radio      = g_radio.load(std::memory_order_relaxed);
+    float echo       = g_echo.load(std::memory_order_relaxed);
+    float gain       = g_gain.load(std::memory_order_relaxed);
+    float makeup     = g_makeup.load(std::memory_order_relaxed);
+    float gate       = g_gate.load(std::memory_order_relaxed);
+    bool flat        = g_flatten.load(std::memory_order_relaxed);
+    float flat_hz    = g_flat_hz.load(std::memory_order_relaxed);
+    float sr         = (real_sr >= 8000.f && real_sr <= 48000.f) ? real_sr : 16000.0f;
 
     std::lock_guard<std::mutex> lock(g_dsp_mutex);
-    init_or_update_dsp(sr, pitch, tone, gate, flat);
+    init_or_update_dsp(sr, pitch, formant_st, hpf_hz, chest_db, pres_db, air_db, gate, flat, flat_hz);
 
     size_t offset = 0;
     while (offset < total) {
@@ -270,7 +295,9 @@ static void process_pcm16_buffer(void *buffer, size_t byte_count, float real_sr)
                 g_echo_w = (g_echo_w + 1) & ECHO_BUF_MASK;
             }
 
-            float out = soft_limit(y);
+            // Post-DSP makeup gain right BEFORE soft limiter (prevents hard clipping)
+            g_makeup_smooth += 0.01f * (makeup - g_makeup_smooth);
+            float out = soft_limit(y * g_makeup_smooth);
             int v = static_cast<int>(out * 32767.0f);
             if (v > 32767) v = 32767;
             if (v < -32768) v = -32768;
@@ -503,18 +530,26 @@ NativeOnModuleLoaded native_init(const NativeAPIEntries *entries) {
 extern "C" JNIEXPORT void JNICALL
 Java_com_vcrexx_module_VCRexxHook_nativeUpdateConfig(
         JNIEnv *, jobject,
-        jboolean enabled, jfloat pitch, jfloat tone,
+        jboolean enabled, jfloat pitch, jfloat formantSt, jfloat hpfHz,
+        jfloat chestDb, jfloat presDb, jfloat airDb,
         jfloat robot, jfloat radio, jfloat echo,
-        jfloat gain, jfloat gate, jboolean flatten) {
+        jfloat inputGain, jfloat makeupGain, jfloat gateAbsMin,
+        jboolean flatten, jfloat flatHz) {
     g_enabled.store(enabled == JNI_TRUE, std::memory_order_relaxed);
     g_pitch.store(pitch, std::memory_order_relaxed);
-    g_tone.store(tone, std::memory_order_relaxed);
+    g_formant_st.store(formantSt, std::memory_order_relaxed);
+    g_hpf_hz.store(hpfHz, std::memory_order_relaxed);
+    g_chest_db.store(chestDb, std::memory_order_relaxed);
+    g_pres_db.store(presDb, std::memory_order_relaxed);
+    g_air_db.store(airDb, std::memory_order_relaxed);
     g_robot.store(robot, std::memory_order_relaxed);
     g_radio.store(radio, std::memory_order_relaxed);
     g_echo.store(echo, std::memory_order_relaxed);
-    g_gain.store(gain, std::memory_order_relaxed);
-    g_gate.store(gate, std::memory_order_relaxed);
+    g_gain.store(inputGain, std::memory_order_relaxed);
+    g_makeup.store(makeupGain, std::memory_order_relaxed);
+    g_gate.store(gateAbsMin, std::memory_order_relaxed);
     g_flatten.store(flatten == JNI_TRUE, std::memory_order_relaxed);
+    g_flat_hz.store(flatHz, std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

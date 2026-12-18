@@ -202,17 +202,7 @@ class FloatingOverlayService : Service() {
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(4) }
                 setOnClickListener {
-                    val next = VoiceConfig(
-                        enabled = true,
-                        preset = preset.id,
-                        pitch = preset.pitch,
-                        tone = preset.tone,
-                        robotMix = preset.robotMix,
-                        radioMix = preset.radioMix,
-                        echoMix = preset.echoMix,
-                        gain = preset.gain,
-                        noiseGate = preset.noiseGate
-                    )
+                    val next = VoiceConfig.fromPreset(preset, enabled = true)
                     app.saveConfig(next)
                     refreshBubbleTint(true)
                     rebuildPanel()
