@@ -35,7 +35,8 @@ class VCRexxHook : XposedModule() {
         radio: Float,
         echo: Float,
         gain: Float,
-        gate: Float
+        gate: Float,
+        flatten: Boolean
     )
 
     private external fun nativeIsHooked(): Boolean
@@ -51,7 +52,7 @@ class VCRexxHook : XposedModule() {
             nativeUpdateConfig(
                 cfg.enabled, cfg.pitch, cfg.tone,
                 cfg.robotMix, cfg.radioMix, cfg.echoMix,
-                cfg.gain, cfg.noiseGate
+                cfg.gain, cfg.noiseGate, cfg.isFlatten
             )
         }
     }
@@ -86,7 +87,7 @@ class VCRexxHook : XposedModule() {
         try {
             System.loadLibrary("vcrexx_native")
             nativeLoaded = true
-            logBoth(Log.INFO, "Loaded libvcrexx_native.so (hooked=${isNativeActive()}) in $target")
+            logBoth(Log.INFO, "Loaded libvcrexx_native.so (PSOLA hooked=${isNativeActive()}) in $target")
         } catch (t: Throwable) {
             logBoth(Log.WARN, "Failed loading native lib: ${t.message}")
         }
@@ -109,7 +110,7 @@ class VCRexxHook : XposedModule() {
                 }
                 prefListener = listener
                 prefs.registerOnSharedPreferenceChangeListener(listener)
-                logBoth(Log.INFO, "RemotePrefs bound! enabled=${currentConfig.enabled} preset=${currentConfig.preset} pitch=${currentConfig.pitch}")
+                logBoth(Log.INFO, "RemotePrefs bound! enabled=${currentConfig.enabled} preset=${currentConfig.preset} pitch=${currentConfig.pitch} flatten=${currentConfig.isFlatten}")
             } catch (t: Throwable) {
                 logBoth(Log.WARN, "Failed to bind remote prefs: ${t.message}")
             }

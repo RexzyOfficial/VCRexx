@@ -13,13 +13,13 @@ enum class VoicePreset(
     val gain: Float,
     val noiseGate: Float
 ) {
-    NORMAL("normal", "Normal", 1.00f, 0.00f, 0.00f, 0.00f, 0.00f, 1.00f, 0.005f),
-    CEWEK("cewek", "Cewek", 1.32f, 0.38f, 0.00f, 0.00f, 0.02f, 1.12f, 0.008f),
-    COWOK("cowok", "Cowok Berat", 0.76f, -0.45f, 0.00f, 0.00f, 0.03f, 1.18f, 0.008f),
-    ANIME("anime", "Anime", 1.55f, 0.55f, 0.00f, 0.00f, 0.00f, 1.10f, 0.008f),
-    ROBOT("robot", "Robot", 0.95f, 0.15f, 0.72f, 0.18f, 0.08f, 1.15f, 0.010f),
-    RADIO("radio", "Radio", 1.00f, 0.20f, 0.00f, 0.95f, 0.02f, 1.28f, 0.015f),
-    HORROR("horror", "Horror", 0.66f, -0.65f, 0.08f, 0.00f, 0.45f, 1.22f, 0.008f);
+    NORMAL("normal", "Normal", 1.00f, 0.00f, 0.00f, 0.00f, 0.00f, 1.00f, 0.0020f),
+    COWOK("cowok", "Cowok Berat", 0.80f, -0.35f, 0.00f, 0.00f, 0.00f, 1.15f, 0.0025f),
+    CEWEK("cewek", "Cewek", 1.55f, 0.40f, 0.00f, 0.00f, 0.00f, 1.25f, 0.0025f),
+    ROBOT("robot", "Robot", 1.00f, -0.15f, 0.12f, 0.25f, 0.08f, 1.15f, 0.0025f),
+    ANIME("anime", "Anime", 1.80f, 0.60f, 0.00f, 0.00f, 0.10f, 1.35f, 0.0025f),
+    RADIO("radio", "Radio", 1.00f, 0.20f, 0.00f, 0.95f, 0.02f, 1.25f, 0.0030f),
+    HORROR("horror", "Horror", 0.68f, -0.55f, 0.08f, 0.00f, 0.45f, 1.22f, 0.0025f);
 
     companion object {
         fun fromId(id: String?): VoicePreset =
@@ -36,8 +36,11 @@ data class VoiceConfig(
     val radioMix: Float = 0.0f,
     val echoMix: Float = 0.0f,
     val gain: Float = 1.0f,
-    val noiseGate: Float = 0.005f
+    val noiseGate: Float = 0.0025f
 ) {
+    val isFlatten: Boolean
+        get() = preset == VoicePreset.ROBOT.id
+
     companion object {
         const val PREF_GROUP = "vcrexx_prefs"
         const val KEY_ENABLED = "enabled"
@@ -53,13 +56,13 @@ data class VoiceConfig(
         fun fromPrefs(prefs: SharedPreferences): VoiceConfig = VoiceConfig(
             enabled = prefs.getBoolean(KEY_ENABLED, false),
             preset = prefs.getString(KEY_PRESET, VoicePreset.NORMAL.id) ?: VoicePreset.NORMAL.id,
-            pitch = prefs.getFloat(KEY_PITCH, 1.0f).coerceIn(0.5f, 2.0f),
+            pitch = prefs.getFloat(KEY_PITCH, 1.0f).coerceIn(0.60f, 2.20f),
             tone = prefs.getFloat(KEY_TONE, 0.0f).coerceIn(-1.0f, 1.0f),
             robotMix = prefs.getFloat(KEY_ROBOT, 0.0f).coerceIn(0.0f, 1.0f),
             radioMix = prefs.getFloat(KEY_RADIO, 0.0f).coerceIn(0.0f, 1.0f),
             echoMix = prefs.getFloat(KEY_ECHO, 0.0f).coerceIn(0.0f, 1.0f),
             gain = prefs.getFloat(KEY_GAIN, 1.0f).coerceIn(0.5f, 2.5f),
-            noiseGate = prefs.getFloat(KEY_GATE, 0.005f).coerceIn(0.0f, 0.15f)
+            noiseGate = prefs.getFloat(KEY_GATE, 0.0025f).coerceIn(0.0005f, 0.030f)
         )
 
         fun writeToPrefs(prefs: SharedPreferences, cfg: VoiceConfig) {
