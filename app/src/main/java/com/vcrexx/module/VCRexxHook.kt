@@ -10,33 +10,47 @@ import io.github.libxposed.api.XposedModuleInterface
 import java.nio.ByteBuffer
 import java.util.WeakHashMap
 
-/**
- * Modern libxposed API 102 module entry point for VCRexx.
- * Hooks standard android.media.AudioRecord.read(...) methods only so it stays
- * compatible with other WhatsApp modules such as Wa Enhancer X.
- */
 class VCRexxHook : XposedModule() {
 
     @Volatile
     private var currentConfig = VoiceConfig()
+    @Volatile
     private var hooksInstalled = false
+    @Volatile
+    private var loggedReadOnce = false
     private val engines = WeakHashMap<AudioRecord, VoiceDspEngine>()
     private var prefListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+    private var currentProcess: String = "unknown"
+
+    override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
+        currentProcess = param.processName ?: "unknown"
+        log(Log.INFO, TAG, "onModuleLoaded proc=$currentProcess")
+        if (currentProcess == "com.vcrexx.module") return
+        installIfNeeded("onModuleLoaded", currentProcess)
+    }
+
+    override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
+        if (param.packageName == "com.vcrexx.module") return
+        log(Log.INFO, TAG, "onPackageLoaded pkg=${param.packageName}")
+        installIfNeeded("onPackageLoaded", param.packageName)
+    }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
-        if (hooksInstalled) return
         if (param.packageName == "com.vcrexx.module") return
+        log(Log.INFO, TAG, "onPackageReady pkg=${param.packageName}")
+        installIfNeeded("onPackageReady", param.packageName)
+    }
 
-        // Avoid injecting into unnecessary crash/push helper processes
-        val proc = param.applicationInfo?.processName ?: param.packageName
-        if (proc.endsWith(":crash") || proc.endsWith(":push") || proc.endsWith(":telemetry")) {
+    @Synchronized
+    private fun installIfNeeded(stage: String, target: String) {
+        if (hooksInstalled) return
+        if (target.endsWith(":crash") || target.endsWith(":push") || target.endsWith(":telemetry")) {
             return
         }
-
         hooksInstalled = true
         bindRemotePrefs()
         hookAudioRecord()
-        log(Log.INFO, TAG, "VCRexx hooked AudioRecord in ${param.packageName} ($proc)")
+        log(Log.INFO, TAG, "VCRexx hooked AudioRecord via $stage in $target (enabled=${currentConfig.enabled}, pitch=${currentConfig.pitch})")
     }
 
     private fun bindRemotePrefs() {
@@ -45,6 +59,7 @@ class VCRexxHook : XposedModule() {
             currentConfig = VoiceConfig.fromPrefs(prefs)
             val listener = SharedPreferences.OnSharedPreferenceChangeListener { sp, _ ->
                 currentConfig = VoiceConfig.fromPrefs(sp)
+                log(Log.INFO, TAG, "Prefs updated: enabled=${currentConfig.enabled} preset=${currentConfig.preset} pitch=${currentConfig.pitch}")
             }
             prefListener = listener
             prefs.registerOnSharedPreferenceChangeListener(listener)
@@ -65,43 +80,56 @@ class VCRexxHook : XposedModule() {
         }
     }
 
+    private fun logReadOnce(sig: String, record: AudioRecord?, count: Int) {
+        if (!loggedReadOnce) {
+            loggedReadOnce = true
+            val rate = try { record?.sampleRate } catch (_: Throwable) { -1 }
+            val fmt = try { record?.audioFormat } catch (_: Throwable) { -1 }
+            log(Log.INFO, TAG, "AudioRecord.$sig fired! count=$count rate=$rate fmt=$fmt enabled=${currentConfig.enabled} proc=$currentProcess")
+        }
+    }
+
     private fun hookAudioRecord() {
         val cls = AudioRecord::class.java
 
-        // read(short[] audioData, int offsetInShorts, int sizeInShorts)
         hookSafe(cls, "read", ShortArray::class.java, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!) { chain ->
             val res = chain.proceed()
             val readCount = (res as? Int) ?: return@hookSafe res
-            if (readCount > 0 && currentConfig.enabled) {
+            if (readCount > 0) {
                 val rec = chain.thisObject as? AudioRecord
-                val arr = chain.getArg(0) as? ShortArray ?: return@hookSafe res
-                val off = (chain.getArg(1) as? Int) ?: 0
-                engineFor(rec).processShortArray(arr, off, readCount, currentConfig)
+                logReadOnce("read(short[],i,i)", rec, readCount)
+                if (currentConfig.enabled) {
+                    val arr = chain.getArg(0) as? ShortArray ?: return@hookSafe res
+                    val off = (chain.getArg(1) as? Int) ?: 0
+                    engineFor(rec).processShortArray(arr, off, readCount, currentConfig)
+                }
             }
             res
         }
 
-        // read(short[] audioData, int offsetInShorts, int sizeInShorts, int readMode)
         hookSafe(cls, "read", ShortArray::class.java, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!) { chain ->
             val res = chain.proceed()
             val readCount = (res as? Int) ?: return@hookSafe res
-            if (readCount > 0 && currentConfig.enabled) {
+            if (readCount > 0) {
                 val rec = chain.thisObject as? AudioRecord
-                val arr = chain.getArg(0) as? ShortArray ?: return@hookSafe res
-                val off = (chain.getArg(1) as? Int) ?: 0
-                engineFor(rec).processShortArray(arr, off, readCount, currentConfig)
+                logReadOnce("read(short[],i,i,i)", rec, readCount)
+                if (currentConfig.enabled) {
+                    val arr = chain.getArg(0) as? ShortArray ?: return@hookSafe res
+                    val off = (chain.getArg(1) as? Int) ?: 0
+                    engineFor(rec).processShortArray(arr, off, readCount, currentConfig)
+                }
             }
             res
         }
 
-        // read(byte[] audioData, int offsetInBytes, int sizeInBytes)
         hookSafe(cls, "read", ByteArray::class.java, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!) { chain ->
             val res = chain.proceed()
             val readCount = (res as? Int) ?: return@hookSafe res
-            if (readCount > 1 && currentConfig.enabled) {
+            if (readCount > 1) {
                 val rec = chain.thisObject as? AudioRecord
+                logReadOnce("read(byte[],i,i)", rec, readCount)
                 val fmt = try { rec?.audioFormat ?: AudioFormat.ENCODING_PCM_16BIT } catch (_: Throwable) { AudioFormat.ENCODING_PCM_16BIT }
-                if (fmt == AudioFormat.ENCODING_PCM_16BIT) {
+                if (currentConfig.enabled && fmt == AudioFormat.ENCODING_PCM_16BIT) {
                     val arr = chain.getArg(0) as? ByteArray ?: return@hookSafe res
                     val off = (chain.getArg(1) as? Int) ?: 0
                     engineFor(rec).processByteArrayPcm16(arr, off, readCount, currentConfig)
@@ -110,14 +138,14 @@ class VCRexxHook : XposedModule() {
             res
         }
 
-        // read(byte[] audioData, int offsetInBytes, int sizeInBytes, int readMode)
         hookSafe(cls, "read", ByteArray::class.java, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!) { chain ->
             val res = chain.proceed()
             val readCount = (res as? Int) ?: return@hookSafe res
-            if (readCount > 1 && currentConfig.enabled) {
+            if (readCount > 1) {
                 val rec = chain.thisObject as? AudioRecord
+                logReadOnce("read(byte[],i,i,i)", rec, readCount)
                 val fmt = try { rec?.audioFormat ?: AudioFormat.ENCODING_PCM_16BIT } catch (_: Throwable) { AudioFormat.ENCODING_PCM_16BIT }
-                if (fmt == AudioFormat.ENCODING_PCM_16BIT) {
+                if (currentConfig.enabled && fmt == AudioFormat.ENCODING_PCM_16BIT) {
                     val arr = chain.getArg(0) as? ByteArray ?: return@hookSafe res
                     val off = (chain.getArg(1) as? Int) ?: 0
                     engineFor(rec).processByteArrayPcm16(arr, off, readCount, currentConfig)
@@ -126,45 +154,47 @@ class VCRexxHook : XposedModule() {
             res
         }
 
-        // read(float[] audioData, int offsetInFloats, int sizeInFloats, int readMode)
         hookSafe(cls, "read", FloatArray::class.java, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!) { chain ->
             val res = chain.proceed()
             val readCount = (res as? Int) ?: return@hookSafe res
-            if (readCount > 0 && currentConfig.enabled) {
+            if (readCount > 0) {
                 val rec = chain.thisObject as? AudioRecord
-                val arr = chain.getArg(0) as? FloatArray ?: return@hookSafe res
-                val off = (chain.getArg(1) as? Int) ?: 0
-                engineFor(rec).processFloatArray(arr, off, readCount, currentConfig)
+                logReadOnce("read(float[],i,i,i)", rec, readCount)
+                if (currentConfig.enabled) {
+                    val arr = chain.getArg(0) as? FloatArray ?: return@hookSafe res
+                    val off = (chain.getArg(1) as? Int) ?: 0
+                    engineFor(rec).processFloatArray(arr, off, readCount, currentConfig)
+                }
             }
             res
         }
 
-        // read(ByteBuffer audioBuffer, int sizeInBytes)
         hookSafe(cls, "read", ByteBuffer::class.java, Int::class.javaPrimitiveType!!) { chain ->
             val buf = chain.getArg(0) as? ByteBuffer
             val startPos = buf?.position() ?: 0
             val res = chain.proceed()
             val readCount = (res as? Int) ?: return@hookSafe res
-            if (readCount > 1 && buf != null && currentConfig.enabled) {
+            if (readCount > 1 && buf != null) {
                 val rec = chain.thisObject as? AudioRecord
+                logReadOnce("read(ByteBuffer,i)", rec, readCount)
                 val fmt = try { rec?.audioFormat ?: AudioFormat.ENCODING_PCM_16BIT } catch (_: Throwable) { AudioFormat.ENCODING_PCM_16BIT }
-                if (fmt == AudioFormat.ENCODING_PCM_16BIT) {
+                if (currentConfig.enabled && fmt == AudioFormat.ENCODING_PCM_16BIT) {
                     engineFor(rec).processByteBufferPcm16(buf, startPos, readCount, currentConfig)
                 }
             }
             res
         }
 
-        // read(ByteBuffer audioBuffer, int sizeInBytes, int readMode)
         hookSafe(cls, "read", ByteBuffer::class.java, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!) { chain ->
             val buf = chain.getArg(0) as? ByteBuffer
             val startPos = buf?.position() ?: 0
             val res = chain.proceed()
             val readCount = (res as? Int) ?: return@hookSafe res
-            if (readCount > 1 && buf != null && currentConfig.enabled) {
+            if (readCount > 1 && buf != null) {
                 val rec = chain.thisObject as? AudioRecord
+                logReadOnce("read(ByteBuffer,i,i)", rec, readCount)
                 val fmt = try { rec?.audioFormat ?: AudioFormat.ENCODING_PCM_16BIT } catch (_: Throwable) { AudioFormat.ENCODING_PCM_16BIT }
-                if (fmt == AudioFormat.ENCODING_PCM_16BIT) {
+                if (currentConfig.enabled && fmt == AudioFormat.ENCODING_PCM_16BIT) {
                     engineFor(rec).processByteBufferPcm16(buf, startPos, readCount, currentConfig)
                 }
             }
