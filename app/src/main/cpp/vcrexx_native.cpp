@@ -12,89 +12,12 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <cstdio>
-
-static uintptr_t find_lib_base(const char *lib_substr) {
-    FILE *fp = fopen("/proc/self/maps", "r");
-    if (!fp) return 0;
-    char line[512];
-    uintptr_t best = 0;
-    while (fgets(line, sizeof(line), fp)) {
-        if (!strstr(line, lib_substr)) continue;
-        unsigned long start = 0, offset = 0;
-        if (sscanf(line, "%lx-%*lx %*4s %lx", &start, &offset) == 2 && offset == 0) {
-            best = static_cast<uintptr_t>(start);
-            break;
-        }
-    }
-    fclose(fp);
-    return best;
-}
-
-static uintptr_t find_elf_sym_offset(const char *path, const char *target_sym) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return 0;
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || st.st_size < 64) {
-        close(fd);
-        return 0;
-    }
-    void *map = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (map == MAP_FAILED) return 0;
-
-    uintptr_t result = 0;
-    auto *base = static_cast<const uint8_t *>(map);
-    auto *ehdr32 = reinterpret_cast<const Elf32_Ehdr *>(base);
-
-#if defined(__arm__)
-    if (ehdr32->e_ident[EI_CLASS] == ELFCLASS32 && ehdr32->e_shoff > 0) {
-        auto *shdrs = reinterpret_cast<const Elf32_Shdr *>(base + ehdr32->e_shoff);
-        for (int i = 0; i < ehdr32->e_shnum; ++i) {
-            if (shdrs[i].sh_type == SHT_DYNSYM && shdrs[i].sh_link < ehdr32->e_shnum) {
-                auto *syms = reinterpret_cast<const Elf32_Sym *>(base + shdrs[i].sh_offset);
-                int count = shdrs[i].sh_size / sizeof(Elf32_Sym);
-                const char *strtab = reinterpret_cast<const char *>(base + shdrs[shdrs[i].sh_link].sh_offset);
-                for (int j = 0; j < count; ++j) {
-                    const char *name = strtab + syms[j].st_name;
-                    if (std::strcmp(name, target_sym) == 0 && syms[j].st_value != 0) {
-                        result = static_cast<uintptr_t>(syms[j].st_value);
-                        break;
-                    }
-                }
-            }
-            if (result != 0) break;
-        }
-    }
-#elif defined(__aarch64__)
-    auto *ehdr64 = reinterpret_cast<const Elf64_Ehdr *>(base);
-    if (ehdr64->e_ident[EI_CLASS] == ELFCLASS64 && ehdr64->e_shoff > 0) {
-        auto *shdrs = reinterpret_cast<const Elf64_Shdr *>(base + ehdr64->e_shoff);
-        for (int i = 0; i < ehdr64->e_shnum; ++i) {
-            if (shdrs[i].sh_type == SHT_DYNSYM && shdrs[i].sh_link < ehdr64->e_shnum) {
-                auto *syms = reinterpret_cast<const Elf64_Sym *>(base + shdrs[i].sh_offset);
-                int count = shdrs[i].sh_size / sizeof(Elf64_Sym);
-                const char *strtab = reinterpret_cast<const char *>(base + shdrs[shdrs[i].sh_link].sh_offset);
-                for (int j = 0; j < count; ++j) {
-                    const char *name = strtab + syms[j].st_name;
-                    if (std::strcmp(name, target_sym) == 0 && syms[j].st_value != 0) {
-                        result = static_cast<uintptr_t>(syms[j].st_value);
-                        break;
-                    }
-                }
-            }
-            if (result != 0) break;
-        }
-    }
-#endif
-    munmap(map, st.st_size);
-    return result;
-}
+#include <ctime>
 
 #define TAG "VCRexxNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
 
-// LSPosed / Vector Native Hook API
 typedef int (*HookFunType)(void *func, void *replace, void **backup);
 typedef int (*UnhookFunType)(void *func);
 typedef void (*NativeOnModuleLoaded)(const char *name, void *handle);
@@ -105,11 +28,19 @@ typedef struct {
     UnhookFunType unhook_func;
 } NativeAPIEntries;
 
+struct AudioRecordBuffer {
+    size_t frameCount;
+    size_t size;
+    void *raw;
+    size_t sequence;
+};
+
 static HookFunType g_hook_func = nullptr;
 static std::atomic<bool> g_hooked{false};
 static std::atomic<bool> g_logged_read{false};
+static std::atomic<bool> g_logged_obtain1{false};
+static std::atomic<bool> g_logged_obtain2{false};
 
-// Live DSP config (updated from Kotlin RemotePrefs via JNI)
 static std::atomic<bool> g_enabled{false};
 static std::atomic<float> g_pitch{1.0f};
 static std::atomic<float> g_tone{0.0f};
@@ -119,7 +50,8 @@ static std::atomic<float> g_echo{0.0f};
 static std::atomic<float> g_gain{1.0f};
 static std::atomic<float> g_gate{0.0f};
 
-// Real-time DSP state (zero heap allocation in audio callback)
+static thread_local bool t_in_dsp = false;
+
 static std::mutex g_dsp_mutex;
 static constexpr int PITCH_BUF_SIZE = 8192;
 static constexpr int PITCH_BUF_MASK = PITCH_BUF_SIZE - 1;
@@ -224,83 +156,205 @@ static inline float process_sample(float input, float sr,
     return out;
 }
 
-using AudioRecordReadFn = ssize_t (*)(void *thiz, void *buffer, size_t userSize, bool blocking);
-static AudioRecordReadFn orig_AudioRecord_read = nullptr;
+static void process_pcm16_buffer(void *buffer, size_t byte_count) {
+    if (!buffer || byte_count < 2 || byte_count > 131072) return;
+    if (!g_enabled.load(std::memory_order_relaxed)) return;
 
-static ssize_t hooked_AudioRecord_read(void *thiz, void *buffer, size_t userSize, bool blocking) {
-    if (!orig_AudioRecord_read) return -1;
-    ssize_t ret = orig_AudioRecord_read(thiz, buffer, userSize, blocking);
+    int16_t *pcm = static_cast<int16_t *>(buffer);
+    size_t samples = byte_count / 2;
+    float pitch = g_pitch.load(std::memory_order_relaxed);
+    float tone = g_tone.load(std::memory_order_relaxed);
+    float robot = g_robot.load(std::memory_order_relaxed);
+    float radio = g_radio.load(std::memory_order_relaxed);
+    float echo = g_echo.load(std::memory_order_relaxed);
+    float gain = g_gain.load(std::memory_order_relaxed);
+    float gate = g_gate.load(std::memory_order_relaxed);
+    float sr = (samples > 1024) ? 48000.0f : 16000.0f;
+
+    std::lock_guard<std::mutex> lock(g_dsp_mutex);
+    for (size_t i = 0; i < samples; ++i) {
+        float s = static_cast<float>(pcm[i]) / 32768.0f;
+        float o = process_sample(s, sr, pitch, tone, robot, radio, echo, gain, gate);
+        int v = static_cast<int>(o * 32767.0f);
+        if (v > 32767) v = 32767;
+        if (v < -32768) v = -32768;
+        pcm[i] = static_cast<int16_t>(v);
+    }
+}
+
+using AudioRecordReadFn = ssize_t (*)(void *thiz, void *buffer, size_t userSize, bool blocking);
+using ObtainBufferTsFn = int32_t (*)(void *thiz, AudioRecordBuffer *audioBuffer,
+                                     const struct timespec *requested,
+                                     struct timespec *elapsed, size_t *nonContig);
+using ObtainBufferMsFn = int32_t (*)(void *thiz, AudioRecordBuffer *audioBuffer,
+                                     int32_t waitCount, size_t *nonContig);
+
+static AudioRecordReadFn orig_read = nullptr;
+static ObtainBufferTsFn orig_obtain_ts = nullptr;
+static ObtainBufferMsFn orig_obtain_ms = nullptr;
+
+static ssize_t hooked_read(void *thiz, void *buffer, size_t userSize, bool blocking) {
+    if (!orig_read) return -1;
+    bool prev = t_in_dsp;
+    t_in_dsp = true;
+    ssize_t ret = orig_read(thiz, buffer, userSize, blocking);
+    t_in_dsp = prev;
     if (ret >= 2 && buffer != nullptr) {
         if (!g_logged_read.exchange(true)) {
-            LOGI("Native AudioRecord::read fired! bytes=%zd enabled=%d pitch=%.2f",
+            LOGI("AudioRecord::read FIRED! bytes=%zd enabled=%d pitch=%.2f",
                  ret, g_enabled.load() ? 1 : 0, g_pitch.load());
         }
-        if (g_enabled.load(std::memory_order_relaxed)) {
-            int16_t *pcm = static_cast<int16_t *>(buffer);
-            size_t samples = static_cast<size_t>(ret) / 2;
-            float pitch = g_pitch.load(std::memory_order_relaxed);
-            float tone = g_tone.load(std::memory_order_relaxed);
-            float robot = g_robot.load(std::memory_order_relaxed);
-            float radio = g_radio.load(std::memory_order_relaxed);
-            float echo = g_echo.load(std::memory_order_relaxed);
-            float gain = g_gain.load(std::memory_order_relaxed);
-            float gate = g_gate.load(std::memory_order_relaxed);
-            // Infer rough sample rate from frame size (48kHz tends to read >1920 bytes)
-            float sr = (samples > 1024) ? 48000.0f : 16000.0f;
-
-            std::lock_guard<std::mutex> lock(g_dsp_mutex);
-            for (size_t i = 0; i < samples; ++i) {
-                float s = static_cast<float>(pcm[i]) / 32768.0f;
-                float o = process_sample(s, sr, pitch, tone, robot, radio, echo, gain, gate);
-                int v = static_cast<int>(o * 32767.0f);
-                if (v > 32767) v = 32767;
-                if (v < -32768) v = -32768;
-                pcm[i] = static_cast<int16_t>(v);
-            }
-        }
+        process_pcm16_buffer(buffer, static_cast<size_t>(ret));
     }
     return ret;
 }
 
-static void try_hook_audioclient(void *handle) {
-    if (g_hooked.load() || !g_hook_func) return;
-
-#if defined(__arm__)
-    const char *sym_name = "_ZN7android11AudioRecord4readEPvjb";
-    const char *lib_path = "/system/lib/libaudioclient.so";
-#else
-    const char *sym_name = "_ZN7android11AudioRecord4readEPvmb";
-    const char *lib_path = "/system/lib64/libaudioclient.so";
-#endif
-
-    void *sym = nullptr;
-    if (handle) {
-        sym = dlsym(handle, sym_name);
+static int32_t hooked_obtain_ts(void *thiz, AudioRecordBuffer *audioBuffer,
+                                const struct timespec *requested,
+                                struct timespec *elapsed, size_t *nonContig) {
+    if (!orig_obtain_ts) return -1;
+    int32_t status = orig_obtain_ts(thiz, audioBuffer, requested, elapsed, nonContig);
+    if (!t_in_dsp && status == 0 && audioBuffer && audioBuffer->raw && audioBuffer->size >= 2) {
+        if (!g_logged_obtain1.exchange(true)) {
+            LOGI("AudioRecord::obtainBuffer(ts) FIRED! frames=%zu bytes=%zu enabled=%d pitch=%.2f",
+                 audioBuffer->frameCount, audioBuffer->size, g_enabled.load() ? 1 : 0, g_pitch.load());
+        }
+        process_pcm16_buffer(audioBuffer->raw, audioBuffer->size);
     }
-    if (!sym) {
-        sym = dlsym(RTLD_DEFAULT, sym_name);
+    return status;
+}
+
+static int32_t hooked_obtain_ms(void *thiz, AudioRecordBuffer *audioBuffer,
+                                int32_t waitCount, size_t *nonContig) {
+    if (!orig_obtain_ms) return -1;
+    int32_t status = orig_obtain_ms(thiz, audioBuffer, waitCount, nonContig);
+    if (!t_in_dsp && status == 0 && audioBuffer && audioBuffer->raw && audioBuffer->size >= 2) {
+        if (!g_logged_obtain2.exchange(true)) {
+            LOGI("AudioRecord::obtainBuffer(ms) FIRED! frames=%zu bytes=%zu enabled=%d pitch=%.2f",
+                 audioBuffer->frameCount, audioBuffer->size, g_enabled.load() ? 1 : 0, g_pitch.load());
+        }
+        process_pcm16_buffer(audioBuffer->raw, audioBuffer->size);
     }
-    if (!sym) {
-        uintptr_t base = find_lib_base("libaudioclient.so");
-        uintptr_t off = find_elf_sym_offset(lib_path, sym_name);
-        LOGI("ELF resolve libaudioclient base=%p off=0x%zx", (void*)base, (size_t)off);
-        if (base != 0 && off != 0) {
-            sym = reinterpret_cast<void *>(base + off);
+    return status;
+}
+
+static uintptr_t find_lib_base(const char *lib_substr) {
+    FILE *fp = fopen("/proc/self/maps", "r");
+    if (!fp) return 0;
+    char line[512];
+    uintptr_t best = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (!strstr(line, lib_substr)) continue;
+        unsigned long start = 0, offset = 0;
+        if (sscanf(line, "%lx-%*lx %*4s %lx", &start, &offset) == 2 && offset == 0) {
+            best = static_cast<uintptr_t>(start);
+            break;
         }
     }
+    fclose(fp);
+    return best;
+}
 
-    if (!sym) {
-        LOGW("Could not resolve %s", sym_name);
+static uintptr_t find_elf_sym_offset(const char *path, const char *target_sym) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 64) {
+        close(fd);
+        return 0;
+    }
+    void *map = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return 0;
+
+    uintptr_t result = 0;
+    auto *base = static_cast<const uint8_t *>(map);
+
+#if defined(__arm__)
+    auto *ehdr = reinterpret_cast<const Elf32_Ehdr *>(base);
+    if (ehdr->e_ident[EI_CLASS] == ELFCLASS32 && ehdr->e_shoff > 0) {
+        auto *shdrs = reinterpret_cast<const Elf32_Shdr *>(base + ehdr->e_shoff);
+        for (int i = 0; i < ehdr->e_shnum; ++i) {
+            if (shdrs[i].sh_type == SHT_DYNSYM && shdrs[i].sh_link < ehdr->e_shnum) {
+                auto *syms = reinterpret_cast<const Elf32_Sym *>(base + shdrs[i].sh_offset);
+                int count = shdrs[i].sh_size / sizeof(Elf32_Sym);
+                const char *strtab = reinterpret_cast<const char *>(base + shdrs[shdrs[i].sh_link].sh_offset);
+                for (int j = 0; j < count; ++j) {
+                    if (std::strcmp(strtab + syms[j].st_name, target_sym) == 0 && syms[j].st_value != 0) {
+                        result = static_cast<uintptr_t>(syms[j].st_value);
+                        break;
+                    }
+                }
+            }
+            if (result != 0) break;
+        }
+    }
+#elif defined(__aarch64__)
+    auto *ehdr = reinterpret_cast<const Elf64_Ehdr *>(base);
+    if (ehdr->e_ident[EI_CLASS] == ELFCLASS64 && ehdr->e_shoff > 0) {
+        auto *shdrs = reinterpret_cast<const Elf64_Shdr *>(base + ehdr->e_shoff);
+        for (int i = 0; i < ehdr->e_shnum; ++i) {
+            if (shdrs[i].sh_type == SHT_DYNSYM && shdrs[i].sh_link < ehdr->e_shnum) {
+                auto *syms = reinterpret_cast<const Elf64_Sym *>(base + shdrs[i].sh_offset);
+                int count = shdrs[i].sh_size / sizeof(Elf64_Sym);
+                const char *strtab = reinterpret_cast<const char *>(base + shdrs[shdrs[i].sh_link].sh_offset);
+                for (int j = 0; j < count; ++j) {
+                    if (std::strcmp(strtab + syms[j].st_name, target_sym) == 0 && syms[j].st_value != 0) {
+                        result = static_cast<uintptr_t>(syms[j].st_value);
+                        break;
+                    }
+                }
+            }
+            if (result != 0) break;
+        }
+    }
+#endif
+    munmap(map, st.st_size);
+    return result;
+}
+
+static bool hook_elf_sym(uintptr_t base, const char *lib_path, const char *sym_name,
+                         void *replacement, void **backup, const char *label) {
+    uintptr_t off = find_elf_sym_offset(lib_path, sym_name);
+    if (off == 0) {
+        LOGW("Symbol not found: %s", label);
+        return false;
+    }
+    void *addr = reinterpret_cast<void *>(base + off);
+    int rc = g_hook_func(addr, replacement, backup);
+    if (rc == 0 && *backup != nullptr) {
+        LOGI("HOOKED %s at %p (off=0x%zx)", label, addr, (size_t)off);
+        return true;
+    }
+    LOGW("Failed hooking %s rc=%d addr=%p", label, rc, addr);
+    return false;
+}
+
+static void try_hook_audioclient(void * /*handle*/) {
+    if (g_hooked.load() || !g_hook_func) return;
+#if defined(__arm__)
+    const char *lib_path = "/system/lib/libaudioclient.so";
+    const char *sym_read = "_ZN7android11AudioRecord4readEPvjb";
+    const char *sym_obt_ts = "_ZN7android11AudioRecord12obtainBufferEPNS0_6BufferEPK8timespecPS3_Pj";
+    const char *sym_obt_ms = "_ZN7android11AudioRecord12obtainBufferEPNS0_6BufferEiPj";
+#else
+    const char *lib_path = "/system/lib64/libaudioclient.so";
+    const char *sym_read = "_ZN7android11AudioRecord4readEPvmb";
+    const char *sym_obt_ts = "_ZN7android11AudioRecord12obtainBufferEPNS0_6BufferEPK8timespecPS3_Pm";
+    const char *sym_obt_ms = "_ZN7android11AudioRecord12obtainBufferEPNS0_6BufferEiPm";
+#endif
+    uintptr_t base = find_lib_base("libaudioclient.so");
+    if (base == 0) {
+        LOGW("libaudioclient.so not mapped yet");
         return;
     }
-
-    int rc = g_hook_func(sym, reinterpret_cast<void *>(hooked_AudioRecord_read),
-                         reinterpret_cast<void **>(&orig_AudioRecord_read));
-    if (rc == 0 && orig_AudioRecord_read != nullptr) {
+    int count = 0;
+    if (hook_elf_sym(base, lib_path, sym_read, (void *)hooked_read, (void **)&orig_read, "read")) count++;
+    if (hook_elf_sym(base, lib_path, sym_obt_ts, (void *)hooked_obtain_ts, (void **)&orig_obtain_ts, "obtainBuffer(ts)")) count++;
+    if (hook_elf_sym(base, lib_path, sym_obt_ms, (void *)hooked_obtain_ms, (void **)&orig_obtain_ms, "obtainBuffer(ms)")) count++;
+    if (count > 0) {
         g_hooked.store(true);
-        LOGI("SUCCESS hooking android::AudioRecord::read at %p", sym);
-    } else {
-        LOGW("hook_func failed rc=%d sym=%p", rc, sym);
+        LOGI("Total hooked in libaudioclient.so: %d", count);
     }
 }
 
@@ -312,10 +366,7 @@ static void on_library_loaded(const char *name, void *handle) {
 
 extern "C" [[gnu::visibility("default")]] [[gnu::used]]
 NativeOnModuleLoaded native_init(const NativeAPIEntries *entries) {
-    if (!entries || !entries->hook_func) {
-        LOGW("native_init received null entries");
-        return nullptr;
-    }
+    if (!entries || !entries->hook_func) return nullptr;
     g_hook_func = entries->hook_func;
     LOGI("native_init called (version=%u)", entries->version);
     try_hook_audioclient(nullptr);
