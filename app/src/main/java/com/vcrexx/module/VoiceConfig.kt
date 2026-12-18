@@ -13,13 +13,13 @@ enum class VoicePreset(
     val gain: Float,
     val noiseGate: Float
 ) {
-    NORMAL("normal", "Normal", 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f),
-    CEWEK("cewek", "Cewek", 1.38f, 0.55f, 0.0f, 0.0f, 0.05f, 1.15f, 0.01f),
-    COWOK("cowok", "Cowok Berat", 0.72f, -0.60f, 0.0f, 0.0f, 0.05f, 1.20f, 0.01f),
-    ANIME("anime", "Anime", 1.68f, 0.80f, 0.0f, 0.0f, 0.0f, 1.10f, 0.01f),
-    ROBOT("robot", "Robot", 0.92f, 0.10f, 0.85f, 0.25f, 0.12f, 1.15f, 0.01f),
-    RADIO("radio", "Radio", 1.0f, 0.25f, 0.0f, 1.0f, 0.04f, 1.35f, 0.02f),
-    HORROR("horror", "Horror", 0.62f, -0.75f, 0.15f, 0.0f, 0.55f, 1.30f, 0.01f);
+    NORMAL("normal", "Normal", 1.00f, 0.00f, 0.00f, 0.00f, 0.00f, 1.00f, 0.005f),
+    CEWEK("cewek", "Cewek", 1.32f, 0.38f, 0.00f, 0.00f, 0.02f, 1.12f, 0.008f),
+    COWOK("cowok", "Cowok Berat", 0.76f, -0.45f, 0.00f, 0.00f, 0.03f, 1.18f, 0.008f),
+    ANIME("anime", "Anime", 1.55f, 0.55f, 0.00f, 0.00f, 0.00f, 1.10f, 0.008f),
+    ROBOT("robot", "Robot", 0.95f, 0.15f, 0.72f, 0.18f, 0.08f, 1.15f, 0.010f),
+    RADIO("radio", "Radio", 1.00f, 0.20f, 0.00f, 0.95f, 0.02f, 1.28f, 0.015f),
+    HORROR("horror", "Horror", 0.66f, -0.65f, 0.08f, 0.00f, 0.45f, 1.22f, 0.008f);
 
     companion object {
         fun fromId(id: String?): VoicePreset =
@@ -36,7 +36,7 @@ data class VoiceConfig(
     val radioMix: Float = 0.0f,
     val echoMix: Float = 0.0f,
     val gain: Float = 1.0f,
-    val noiseGate: Float = 0.0f
+    val noiseGate: Float = 0.005f
 ) {
     companion object {
         const val PREF_GROUP = "vcrexx_prefs"
@@ -59,7 +59,7 @@ data class VoiceConfig(
             radioMix = prefs.getFloat(KEY_RADIO, 0.0f).coerceIn(0.0f, 1.0f),
             echoMix = prefs.getFloat(KEY_ECHO, 0.0f).coerceIn(0.0f, 1.0f),
             gain = prefs.getFloat(KEY_GAIN, 1.0f).coerceIn(0.5f, 2.5f),
-            noiseGate = prefs.getFloat(KEY_GATE, 0.0f).coerceIn(0.0f, 0.15f)
+            noiseGate = prefs.getFloat(KEY_GATE, 0.005f).coerceIn(0.0f, 0.15f)
         )
 
         fun writeToPrefs(prefs: SharedPreferences, cfg: VoiceConfig) {
