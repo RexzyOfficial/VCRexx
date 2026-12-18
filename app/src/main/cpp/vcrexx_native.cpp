@@ -193,13 +193,7 @@ static void init_or_update_dsp(float sr, float pitch, float tone, float gate_min
     }
 }
 
-static inline float infer_sample_rate(size_t samples) {
-    if (samples >= 480 && (samples % 480 == 0)) return 48000.0f;
-    if (samples > 1280) return 48000.0f;
-    return 16000.0f;
-}
-
-static void process_pcm16_buffer(void *buffer, size_t byte_count) {
+static void process_pcm16_buffer(void *buffer, size_t byte_count, float real_sr) {
     if (!buffer || byte_count < 2 || byte_count > 131072) return;
     if (!g_enabled.load(std::memory_order_relaxed)) return;
 
@@ -215,7 +209,7 @@ static void process_pcm16_buffer(void *buffer, size_t byte_count) {
     float gain  = g_gain.load(std::memory_order_relaxed);
     float gate  = g_gate.load(std::memory_order_relaxed);
     bool flat   = g_flatten.load(std::memory_order_relaxed);
-    float sr    = infer_sample_rate(total);
+    float sr    = (real_sr >= 8000.f && real_sr <= 48000.f) ? real_sr : 16000.0f;
 
     std::lock_guard<std::mutex> lock(g_dsp_mutex);
     init_or_update_dsp(sr, pitch, tone, gate, flat);
@@ -292,10 +286,23 @@ using ObtainBufferTsFn = int32_t (*)(void *thiz, AudioRecordBuffer *audioBuffer,
                                      struct timespec *elapsed, size_t *nonContig);
 using ObtainBufferMsFn = int32_t (*)(void *thiz, AudioRecordBuffer *audioBuffer,
                                      int32_t waitCount, size_t *nonContig);
+using GetSampleRateFn = uint32_t (*)(const void *thiz);
 
 static AudioRecordReadFn orig_read = nullptr;
 static ObtainBufferTsFn orig_obtain_ts = nullptr;
 static ObtainBufferMsFn orig_obtain_ms = nullptr;
+static GetSampleRateFn fn_get_sample_rate = nullptr;
+
+static inline float query_sample_rate(const void *thiz) {
+    if (fn_get_sample_rate && thiz) {
+        uint32_t sr = fn_get_sample_rate(thiz);
+        if (sr >= 8000 && sr <= 48000) {
+            return static_cast<float>(sr);
+        }
+    }
+    // Stable fallback: keep current rate if already initialized, else 16 kHz (never flip on chunk size!)
+    return (g_cur_sr >= 8000.f && g_cur_sr <= 48000.f) ? g_cur_sr : 16000.0f;
+}
 
 static ssize_t hooked_read(void *thiz, void *buffer, size_t userSize, bool blocking) {
     if (!orig_read) return -1;
@@ -304,11 +311,12 @@ static ssize_t hooked_read(void *thiz, void *buffer, size_t userSize, bool block
     ssize_t ret = orig_read(thiz, buffer, userSize, blocking);
     t_in_dsp = prev;
     if (ret >= 2 && buffer != nullptr) {
+        float sr = query_sample_rate(thiz);
         if (!g_logged_read.exchange(true)) {
-            LOGI("AudioRecord::read FIRED! bytes=%zd enabled=%d pitch=%.2f",
-                 ret, g_enabled.load() ? 1 : 0, g_pitch.load());
+            LOGI("AudioRecord::read FIRED! bytes=%zd sr=%.0f enabled=%d pitch=%.2f",
+                 ret, sr, g_enabled.load() ? 1 : 0, g_pitch.load());
         }
-        process_pcm16_buffer(buffer, static_cast<size_t>(ret));
+        process_pcm16_buffer(buffer, static_cast<size_t>(ret), sr);
     }
     return ret;
 }
@@ -319,11 +327,12 @@ static int32_t hooked_obtain_ts(void *thiz, AudioRecordBuffer *audioBuffer,
     if (!orig_obtain_ts) return -1;
     int32_t status = orig_obtain_ts(thiz, audioBuffer, requested, elapsed, nonContig);
     if (!t_in_dsp && status == 0 && audioBuffer && audioBuffer->raw && audioBuffer->size >= 2) {
+        float sr = query_sample_rate(thiz);
         if (!g_logged_obtain1.exchange(true)) {
-            LOGI("AudioRecord::obtainBuffer(ts) FIRED! frames=%zu bytes=%zu enabled=%d pitch=%.2f",
-                 audioBuffer->frameCount, audioBuffer->size, g_enabled.load() ? 1 : 0, g_pitch.load());
+            LOGI("AudioRecord::obtainBuffer(ts) FIRED! frames=%zu bytes=%zu sr=%.0f enabled=%d pitch=%.2f",
+                 audioBuffer->frameCount, audioBuffer->size, sr, g_enabled.load() ? 1 : 0, g_pitch.load());
         }
-        process_pcm16_buffer(audioBuffer->raw, audioBuffer->size);
+        process_pcm16_buffer(audioBuffer->raw, audioBuffer->size, sr);
     }
     return status;
 }
@@ -333,11 +342,12 @@ static int32_t hooked_obtain_ms(void *thiz, AudioRecordBuffer *audioBuffer,
     if (!orig_obtain_ms) return -1;
     int32_t status = orig_obtain_ms(thiz, audioBuffer, waitCount, nonContig);
     if (!t_in_dsp && status == 0 && audioBuffer && audioBuffer->raw && audioBuffer->size >= 2) {
+        float sr = query_sample_rate(thiz);
         if (!g_logged_obtain2.exchange(true)) {
-            LOGI("AudioRecord::obtainBuffer(ms) FIRED! frames=%zu bytes=%zu enabled=%d pitch=%.2f",
-                 audioBuffer->frameCount, audioBuffer->size, g_enabled.load() ? 1 : 0, g_pitch.load());
+            LOGI("AudioRecord::obtainBuffer(ms) FIRED! frames=%zu bytes=%zu sr=%.0f enabled=%d pitch=%.2f",
+                 audioBuffer->frameCount, audioBuffer->size, sr, g_enabled.load() ? 1 : 0, g_pitch.load());
         }
-        process_pcm16_buffer(audioBuffer->raw, audioBuffer->size);
+        process_pcm16_buffer(audioBuffer->raw, audioBuffer->size, sr);
     }
     return status;
 }
@@ -453,6 +463,13 @@ static void try_hook_audioclient(void * /*handle*/) {
         return;
     }
     int count = 0;
+    uintptr_t sr_off = find_elf_sym_offset(lib_path, "_ZNK7android11AudioRecord13getSampleRateEv");
+    if (sr_off != 0) {
+        fn_get_sample_rate = reinterpret_cast<GetSampleRateFn>(base + sr_off);
+        LOGI("Resolved AudioRecord::getSampleRate at %p (off=0x%zx)", (void *)fn_get_sample_rate, (size_t)sr_off);
+    } else {
+        LOGW("AudioRecord::getSampleRate not found, using stable 16kHz fallback");
+    }
     if (hook_elf_sym(base, lib_path, sym_read, (void *)hooked_read, (void **)&orig_read, "read")) count++;
     if (hook_elf_sym(base, lib_path, sym_obt_ts, (void *)hooked_obtain_ts, (void **)&orig_obtain_ts, "obtainBuffer(ts)")) count++;
     if (hook_elf_sym(base, lib_path, sym_obt_ms, (void *)hooked_obtain_ms, (void **)&orig_obtain_ms, "obtainBuffer(ms)")) count++;
