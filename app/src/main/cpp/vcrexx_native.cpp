@@ -128,8 +128,10 @@ static void init_or_update_dsp(float sr, float pitch, float tone, float gate_min
         gc.floorGain = 0.0f;   // TRUE silence when gate is closed
         gc.openRatio = 3.0f;
         gc.closeRatio = 1.8f;
-        gc.holdMs = 140.f;
+        gc.holdMs = 160.f;
         gc.lookaheadMs = 4.f;
+        gc.learnMs = 0.f;
+        gc.maxFloor = 0.015f;
         g_voice_gate.init(sr, gc);
         g_psola.init(sr, 85.f, 300.f);
         g_hpf_in.reset();
@@ -152,8 +154,10 @@ static void init_or_update_dsp(float sr, float pitch, float tone, float gate_min
         gc.floorGain = 0.0f;
         gc.openRatio = 3.0f;
         gc.closeRatio = 1.8f;
-        gc.holdMs = 140.f;
+        gc.holdMs = 160.f;
         gc.lookaheadMs = 4.f;
+        gc.learnMs = 0.f;
+        gc.maxFloor = 0.015f;
         g_voice_gate.init(sr, gc);
     }
 

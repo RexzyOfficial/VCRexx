@@ -106,7 +106,8 @@ class VoiceGate {
     float releaseMs = 70.f;
     float floorGain = 0.0f;    // 0 = mute total
     float lookaheadMs = 4.f;
-    float learnMs = 400.f;     // awal sesi: anggap diam, pelajari noise floor
+    float learnMs = 0.f;       // 0 = langsung siap dari kata pertama
+    float maxFloor = 0.015f;   // batas atas noise floor biar suara nggak pernah ditelan
   };
 
   void init(float fs) { init(fs, Config{}); }
@@ -122,7 +123,7 @@ class VoiceGate {
     aGainAtk_ = tc(c.attackMs); aGainRel_ = tc(c.releaseMs);
     holdSamples_ = (int)(c.holdMs * 0.001f * fs);
     learnLeft_ = (int)(c.learnMs * 0.001f * fs);
-    dlp_ = env_ = 0.f; nf_ = 0.01f; gain_ = c.floorGain; open_ = false; hold_ = 0;
+    dlp_ = env_ = 0.f; nf_ = 0.001f; gain_ = c.floorGain; open_ = false; hold_ = 0;
   }
 
   inline float process(float x) {
@@ -134,9 +135,11 @@ class VoiceGate {
     if (learnLeft_ > 0) {                       // fase belajar noise floor
       --learnLeft_;
       nf_ += aLearn_ * (env_ - nf_);
+      if (nf_ > cfg_.maxFloor) nf_ = cfg_.maxFloor;
     } else {
       if (env_ < nf_) nf_ += aFloorDn_ * (env_ - nf_);
       else nf_ += (open_ ? aFloorUpOpen_ : aFloorUpClosed_) * (env_ - nf_);
+      if (nf_ > cfg_.maxFloor) nf_ = cfg_.maxFloor;
       const float openThr = nf_ * cfg_.openRatio + cfg_.absMin;
       const float closeThr = nf_ * cfg_.closeRatio + cfg_.absMin;
       if (!open_) {
