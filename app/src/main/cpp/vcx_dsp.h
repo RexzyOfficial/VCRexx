@@ -358,7 +358,7 @@ class PsolaShifter {
     }
 
     // --- histeresis voiced/unvoiced
-    const bool strong = conf >= 0.60f, weak = conf >= 0.42f;
+    const bool strong = conf >= 0.55f, weak = conf >= 0.40f;
     if (!voiced_) {
       if (strong) { if (++onCnt_ >= 2) { voiced_ = true; offCnt_ = 0; } } else onCnt_ = 0;
     } else {
@@ -522,10 +522,10 @@ struct Preset {
 };
 //                                   pitch  tone   flat  flatHz hpf  chest pres  air   ring  radio echo
 constexpr Preset kPresets[] = {
-  {"Cowok Berat",                    0.80f, -0.35f, 0.f,  110.f,  80.f, +2.0f, +1.5f, +0.0f, 0.00f, 0.00f, 0.00f},
-  {"Cewek",                          1.55f, +0.40f, 0.f,  110.f, 150.f, -3.0f, +1.0f, +1.0f, 0.00f, 0.00f, 0.00f},
-  {"Robot",                          1.00f, -0.15f, 1.f,  105.f, 100.f,  0.0f, +2.0f, +0.0f, 0.12f, 0.25f, 0.08f},
-  {"Anime",                          1.80f, +0.60f, 0.f,  110.f, 160.f, -4.0f, +1.5f, +1.5f, 0.00f, 0.00f, 0.10f},
+  {"Cowok Berat",                    0.88f, -0.28f, 0.f,  110.f,  80.f, +1.51f, +0.60f, +0.00f, 0.00f, 0.00f, 0.00f},
+  {"Cewek",                          1.50f, +0.48f, 0.f,  110.f, 125.f, -2.21f, +1.20f, +0.48f, 0.00f, 0.00f, 0.00f},
+  {"Robot",                          1.00f, -0.10f, 1.f,  115.f,  95.f, +0.30f, +1.50f, +0.40f, 0.07f, 0.15f, 0.02f},
+  {"Anime",                          1.62f, +0.42f, 0.f,  110.f, 135.f, -1.93f, +1.05f, +0.42f, 0.00f, 0.00f, 0.03f},
 };
 
 /* ---------------------------------------------------------------------------

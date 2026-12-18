@@ -14,10 +14,10 @@ enum class VoicePreset(
     val noiseGate: Float
 ) {
     NORMAL("normal", "Normal", 1.00f, 0.00f, 0.00f, 0.00f, 0.00f, 1.00f, 0.0020f),
-    COWOK("cowok", "Cowok Berat", 0.80f, -0.35f, 0.00f, 0.00f, 0.00f, 1.15f, 0.0025f),
-    CEWEK("cewek", "Cewek", 1.55f, 0.40f, 0.00f, 0.00f, 0.00f, 1.25f, 0.0025f),
-    ROBOT("robot", "Robot", 1.00f, -0.15f, 0.12f, 0.25f, 0.08f, 1.15f, 0.0025f),
-    ANIME("anime", "Anime", 1.80f, 0.60f, 0.00f, 0.00f, 0.10f, 1.35f, 0.0025f),
+    COWOK("cowok", "Cowok Berat", 0.88f, -0.28f, 0.00f, 0.00f, 0.00f, 1.10f, 0.0025f),
+    CEWEK("cewek", "Cewek", 1.50f, 0.48f, 0.00f, 0.00f, 0.00f, 1.08f, 0.0025f),
+    ROBOT("robot", "Robot", 1.00f, -0.10f, 0.07f, 0.15f, 0.02f, 1.08f, 0.0025f),
+    ANIME("anime", "Anime", 1.62f, 0.42f, 0.00f, 0.00f, 0.03f, 1.10f, 0.0025f),
     RADIO("radio", "Radio", 1.00f, 0.20f, 0.00f, 0.95f, 0.02f, 1.25f, 0.0030f),
     HORROR("horror", "Horror", 0.68f, -0.55f, 0.08f, 0.00f, 0.45f, 1.22f, 0.0025f);
 

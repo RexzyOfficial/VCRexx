@@ -170,23 +170,24 @@ static void init_or_update_dsp(float sr, float pitch, float tone, float gate_min
 
         // Formant ratio: tone -1..+1 => +-6 semitones
         float rf = vcx::toneToFormant(tone);
-        g_psola.setParams(pitch, rf, flatten ? 1.0f : 0.0f, 105.0f);
+        g_psola.setParams(pitch, rf, flatten ? 1.0f : 0.0f, flatten ? 115.0f : 105.0f);
 
-        // Adaptive HPF: deeper voice keeps more low end, female/anime cuts chest rumble
-        float hpf_hz = 100.f;
-        if (tone >= 0.45f) hpf_hz = 160.f;
-        else if (tone >= 0.25f) hpf_hz = 150.f;
-        else if (tone <= -0.25f) hpf_hz = 80.f;
+        // Adaptive HPF: gentler cuts so female/anime keep natural warmth
+        float hpf_hz = 95.f;
+        if (tone <= -0.25f) hpf_hz = 80.f;
+        else if (tone >= 0.46f) hpf_hz = 125.f;
+        else if (tone >= 0.35f) hpf_hz = 135.f;
+        if (flatten) hpf_hz = 95.f;
         g_hpf_in.highpass(sr, hpf_hz, 0.7071f);
 
-        // Anti-hiss LPF
-        float lpf_hz = (sr > 24000.f) ? 8800.f : 6500.f;
+        // Gentle HF smoothing LPF
+        float lpf_hz = std::fmin(0.44f * sr, (sr > 24000.f) ? 9500.f : 7000.f);
         g_lpf_anti.lowpass(sr, lpf_hz, 0.7071f);
 
-        // EQ bank matching vcx_dsp.h table
-        float chest_db = (tone >= 0.f) ? (-tone * 7.0f) : (-tone * 5.7f);
-        float pres_db  = flatten ? 2.0f : (tone >= 0.f ? tone * 2.5f : -tone * 4.0f);
-        float air_db   = (tone >= 0.2f) ? (tone * 2.5f) : 0.f;
+        // Tuned EQ bank (natural warmth, less harsh sibilance)
+        float chest_db = flatten ? 0.3f : (tone >= 0.f ? -tone * 4.6f : -tone * 5.4f);
+        float pres_db  = flatten ? 1.5f : (tone >= 0.f ? tone * 2.5f : -tone * 2.14f);
+        float air_db   = flatten ? 0.4f : (tone >= 0.2f ? tone * 1.0f : 0.f);
         g_eq_chest.set(sr, 210.f, 1.1f, chest_db);
         g_eq_pres.set(sr, 2300.f, 1.0f, pres_db);
         g_eq_air.set(sr, 4400.f, 1.2f, air_db);
