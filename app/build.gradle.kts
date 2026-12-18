@@ -8,11 +8,26 @@ android {
     compileSdk = 36
 
     defaultConfig {
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags += "-O2"
+            }
+        }
         applicationId = "com.vcrexx.module"
         minSdk = 26
         targetSdk = 34
         versionCode = 1
         versionName = "1.0.0-mvp"
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     buildTypes {
