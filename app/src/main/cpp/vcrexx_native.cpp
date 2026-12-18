@@ -6,6 +6,89 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <elf.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <cstdio>
+
+static uintptr_t find_lib_base(const char *lib_substr) {
+    FILE *fp = fopen("/proc/self/maps", "r");
+    if (!fp) return 0;
+    char line[512];
+    uintptr_t best = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (!strstr(line, lib_substr)) continue;
+        unsigned long start = 0, offset = 0;
+        if (sscanf(line, "%lx-%*lx %*4s %lx", &start, &offset) == 2 && offset == 0) {
+            best = static_cast<uintptr_t>(start);
+            break;
+        }
+    }
+    fclose(fp);
+    return best;
+}
+
+static uintptr_t find_elf_sym_offset(const char *path, const char *target_sym) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 64) {
+        close(fd);
+        return 0;
+    }
+    void *map = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return 0;
+
+    uintptr_t result = 0;
+    auto *base = static_cast<const uint8_t *>(map);
+    auto *ehdr32 = reinterpret_cast<const Elf32_Ehdr *>(base);
+
+#if defined(__arm__)
+    if (ehdr32->e_ident[EI_CLASS] == ELFCLASS32 && ehdr32->e_shoff > 0) {
+        auto *shdrs = reinterpret_cast<const Elf32_Shdr *>(base + ehdr32->e_shoff);
+        for (int i = 0; i < ehdr32->e_shnum; ++i) {
+            if (shdrs[i].sh_type == SHT_DYNSYM && shdrs[i].sh_link < ehdr32->e_shnum) {
+                auto *syms = reinterpret_cast<const Elf32_Sym *>(base + shdrs[i].sh_offset);
+                int count = shdrs[i].sh_size / sizeof(Elf32_Sym);
+                const char *strtab = reinterpret_cast<const char *>(base + shdrs[shdrs[i].sh_link].sh_offset);
+                for (int j = 0; j < count; ++j) {
+                    const char *name = strtab + syms[j].st_name;
+                    if (std::strcmp(name, target_sym) == 0 && syms[j].st_value != 0) {
+                        result = static_cast<uintptr_t>(syms[j].st_value);
+                        break;
+                    }
+                }
+            }
+            if (result != 0) break;
+        }
+    }
+#elif defined(__aarch64__)
+    auto *ehdr64 = reinterpret_cast<const Elf64_Ehdr *>(base);
+    if (ehdr64->e_ident[EI_CLASS] == ELFCLASS64 && ehdr64->e_shoff > 0) {
+        auto *shdrs = reinterpret_cast<const Elf64_Shdr *>(base + ehdr64->e_shoff);
+        for (int i = 0; i < ehdr64->e_shnum; ++i) {
+            if (shdrs[i].sh_type == SHT_DYNSYM && shdrs[i].sh_link < ehdr64->e_shnum) {
+                auto *syms = reinterpret_cast<const Elf64_Sym *>(base + shdrs[i].sh_offset);
+                int count = shdrs[i].sh_size / sizeof(Elf64_Sym);
+                const char *strtab = reinterpret_cast<const char *>(base + shdrs[shdrs[i].sh_link].sh_offset);
+                for (int j = 0; j < count; ++j) {
+                    const char *name = strtab + syms[j].st_name;
+                    if (std::strcmp(name, target_sym) == 0 && syms[j].st_value != 0) {
+                        result = static_cast<uintptr_t>(syms[j].st_value);
+                        break;
+                    }
+                }
+            }
+            if (result != 0) break;
+        }
+    }
+#endif
+    munmap(map, st.st_size);
+    return result;
+}
 
 #define TAG "VCRexxNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -181,26 +264,33 @@ static ssize_t hooked_AudioRecord_read(void *thiz, void *buffer, size_t userSize
 
 static void try_hook_audioclient(void *handle) {
     if (g_hooked.load() || !g_hook_func) return;
-    void *h = handle;
-    if (!h) {
-        h = dlopen("libaudioclient.so", RTLD_NOW | RTLD_NOLOAD);
+
+#if defined(__arm__)
+    const char *sym_name = "_ZN7android11AudioRecord4readEPvjb";
+    const char *lib_path = "/system/lib/libaudioclient.so";
+#else
+    const char *sym_name = "_ZN7android11AudioRecord4readEPvmb";
+    const char *lib_path = "/system/lib64/libaudioclient.so";
+#endif
+
+    void *sym = nullptr;
+    if (handle) {
+        sym = dlsym(handle, sym_name);
     }
-    if (!h) {
-        h = dlopen("/system/lib/libaudioclient.so", RTLD_NOW);
+    if (!sym) {
+        sym = dlsym(RTLD_DEFAULT, sym_name);
     }
-    if (!h) {
-        LOGW("Could not open libaudioclient.so");
-        return;
+    if (!sym) {
+        uintptr_t base = find_lib_base("libaudioclient.so");
+        uintptr_t off = find_elf_sym_offset(lib_path, sym_name);
+        LOGI("ELF resolve libaudioclient base=%p off=0x%zx", (void*)base, (size_t)off);
+        if (base != 0 && off != 0) {
+            sym = reinterpret_cast<void *>(base + off);
+        }
     }
 
-    // Exact mangled symbol from Samsung A13 4G Android 14 (armeabi-v7a)
-    void *sym = dlsym(h, "_ZN7android11AudioRecord4readEPvjb");
     if (!sym) {
-        // Fallback for 64-bit devices (size_t = unsigned long)
-        sym = dlsym(h, "_ZN7android11AudioRecord4readEPvmb");
-    }
-    if (!sym) {
-        LOGW("AudioRecord::read symbol not found in libaudioclient.so");
+        LOGW("Could not resolve %s", sym_name);
         return;
     }
 
