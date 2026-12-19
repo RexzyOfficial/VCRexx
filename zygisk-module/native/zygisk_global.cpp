@@ -35,6 +35,7 @@
 
 #define TAG "VCRexxGlobal"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
 
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
@@ -383,7 +384,13 @@ static void companion_handler(int sock) {
         }
     }
 
-    send_reply_with_fd(sock, rep, fd_to_send);
+    LOGI("companion pkg=%s allow=%u has_fd=%u en=%d pitch=%.2f",
+         pkg, rep.allow, rep.has_fd, rep.cfg.enabled, rep.cfg.pitch);
+    if (!send_reply_with_fd(sock, rep, fd_to_send)) {
+        LOGW("sendmsg failed for %s, fallback plain write", pkg);
+        rep.has_fd = 0;
+        write_all(sock, &rep, sizeof(rep));
+    }
     close(sock);
 }
 
@@ -721,7 +728,11 @@ static int32_t proxy_obtain_ms(void* thiz, AudioRecordBuffer* ab, int32_t wc, si
 
 static void install_hooks() {
     if (__atomic_exchange_n(&g_hooks_installed, 1, __ATOMIC_ACQ_REL) != 0) return;
-    if (shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false) != 0) return;
+    int sh_rc = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
+    if (sh_rc != 0) {
+        LOGW("shadowhook_init failed rc=%d err=%d", sh_rc, shadowhook_get_init_errno());
+        return;
+    }
 
 #if defined(__arm__)
     const char* sym_read   = "_ZN7android11AudioRecord4readEPvjb";
@@ -799,8 +810,11 @@ class VCRexxZygiskModule : public zygisk::ModuleBase {
         }
 
         // Ask root companion (zero sepolicy.rule needed!)
+        const bool is_trace = (std::strcmp(base_pkg, "com.whatsapp.w4b") == 0);
+        if (is_trace) LOGI("preAppSpecialize trace pkg=%s uid=%d app_id=%d", base_pkg, args->uid, app_id);
         int sock = api_->connectCompanion();
         if (sock < 0) {
+            if (is_trace) LOGW("connectCompanion failed for %s sock=%d", base_pkg, sock);
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -812,6 +826,10 @@ class VCRexxZygiskModule : public zygisk::ModuleBase {
                   recv_reply_with_fd(sock, &rep, &shm_fd);
         close(sock);
 
+        if (is_trace) {
+            LOGI("companion reply pkg=%s ok=%d allow=%u has_fd=%u shm_fd=%d en=%d",
+                 base_pkg, ok ? 1 : 0, rep.allow, rep.has_fd, shm_fd, rep.cfg.enabled);
+        }
         if (!ok || rep.allow == 0) {
             if (shm_fd >= 0) close(shm_fd);
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
