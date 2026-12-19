@@ -113,8 +113,8 @@ static uintptr_t find_remote_func(pid_t pid, const char* /*lib_name*/, void* loc
             const char* slash = std::strrchr(line, '/');
             if (!slash) break;
             std::strncpy(match_name, slash + 1, sizeof(match_name) - 1);
-            // Load base = segment start - file offset
-            local_base = static_cast<uintptr_t>(s - off);
+            // Keep exact first segment base (matches find_module_base_exact on target)
+            local_base = 0;
             found = true;
             break;
         }
@@ -122,8 +122,9 @@ static uintptr_t find_remote_func(pid_t pid, const char* /*lib_name*/, void* loc
     std::fclose(f);
     if (!found || match_name[0] == '\0') return 0;
 
+    local_base = find_module_base_exact(0, match_name);
     uintptr_t remote_base = find_module_base_exact(pid, match_name);
-    if (!remote_base) return 0;
+    if (!local_base || !remote_base) return 0;
     uintptr_t sym_off = target - local_base;
     uintptr_t res = remote_base + sym_off;
     std::printf("[*] sym %s: local=%p base=%p off=0x%lx -> remote=%p (rbase=%p)\n",
