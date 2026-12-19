@@ -7,7 +7,10 @@
 //   - Zero SELinux file access inside mediaserver: root vcrexx-inject writes
 //     live preset config directly into exported `g_vcx_media_cfg` via /proc/<pid>/mem.
 // =============================================================================
-#include "shadowhook.h"
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#include <sys/mman.h>
 
 #include <android/log.h>
 #include <cmath>
@@ -406,59 +409,144 @@ static int32_t proxy_obtain_ms(void* thiz, AudioRecordBuffer* ab, int32_t wc, si
     return st;
 }
 
-static void install_hooks() {
-    if (__atomic_exchange_n(&g_hooks_installed, 1, __ATOMIC_ACQ_REL) != 0) return;
-    int sh_rc = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
-    if (sh_rc != 0) {
-        LOGW("shadowhook_init failed rc=%d err=%d msg=%s", sh_rc, shadowhook_get_init_errno(),
-             shadowhook_to_errmsg(shadowhook_get_init_errno()));
-        return;
-    }
-
 #if defined(__arm__)
-    const char* sym_read   = "_ZN7android11AudioRecord4readEPvjb";
-    const char* sym_obt_ts = "_ZN7android11AudioRecord12obtainBufferEPNS0_6BufferEPK8timespecPS3_Pj";
-    const char* sym_obt_ms = "_ZN7android11AudioRecord12obtainBufferEPNS0_6BufferEiPj";
+static constexpr const char* kSymRead  = "_ZN7android11AudioRecord4readEPvjb";
+static constexpr const char* kSymObtTs = "_ZN7android11AudioRecord12obtainBufferEPNS0_6BufferEPK8timespecPS3_Pj";
+static constexpr const char* kSymObtMs = "_ZN7android11AudioRecord12obtainBufferEPNS0_6BufferEiPj";
+using ElfDyn = Elf32_Dyn;
+using ElfSym = Elf32_Sym;
+using ElfRel = Elf32_Rel;
+#define VCX_R_SYM(i) ELF32_R_SYM(i)
 #else
-    const char* sym_read   = "_ZN7android11AudioRecord4readEPvmb";
-    const char* sym_obt_ts = "_ZN7android11AudioRecord12obtainBufferEPNS0_6BufferEPK8timespecPS3_Pm";
-    const char* sym_obt_ms = "_ZN7android11AudioRecord12obtainBufferEPNS0_6BufferEiPm";
+static constexpr const char* kSymRead  = "_ZN7android11AudioRecord4readEPvmb";
+static constexpr const char* kSymObtTs = "_ZN7android11AudioRecord12obtainBufferEPNS0_6BufferEPK8timespecPS3_Pm";
+static constexpr const char* kSymObtMs = "_ZN7android11AudioRecord12obtainBufferEPNS0_6BufferEiPm";
+using ElfDyn = Elf64_Dyn;
+using ElfSym = Elf64_Sym;
+using ElfRel = Elf64_Rela;
+#define VCX_R_SYM(i) ELF64_R_SYM(i)
 #endif
 
-    void* h = shadowhook_dlopen("libaudioclient.so");
-    if (h) {
-        fn_get_sr = reinterpret_cast<GetSampleRateFn>(
-            shadowhook_dlsym_dynsym(h, "_ZNK7android11AudioRecord16getHalSampleRateEv"));
-        if (!fn_get_sr) {
-            fn_get_sr = reinterpret_cast<GetSampleRateFn>(
-                shadowhook_dlsym_dynsym(h, "_ZNK7android11AudioRecord13getSampleRateEv"));
-        }
-        shadowhook_dlclose(h);
+static bool patch_got_slot(void** slot, void* new_fn, void** orig_out) {
+    long page_sz = sysconf(_SC_PAGESIZE);
+    if (page_sz <= 0) page_sz = 4096;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(slot);
+    uintptr_t page = addr & ~(static_cast<uintptr_t>(page_sz) - 1);
+    if (mprotect(reinterpret_cast<void*>(page), static_cast<size_t>(page_sz),
+                 PROT_READ | PROT_WRITE) != 0) {
+        return false;
+    }
+    if (orig_out && !*orig_out) {
+        *orig_out = *slot;
+    }
+    *slot = new_fn;
+    return true;
+}
+
+struct GotCtx {
+    int count;
+};
+
+static int got_iterate_cb(struct dl_phdr_info* info, size_t, void* data) {
+    if (!info || !info->dlpi_name) return 0;
+    // Hook AudioRecord imports in stagefright / mediaplayerservice (skip self & audioclient)
+    if (!std::strstr(info->dlpi_name, "libstagefright.so") &&
+        !std::strstr(info->dlpi_name, "libmediaplayerservice.so")) {
+        return 0;
     }
 
-    LOGI("mediaserver shadowhook init ok, fn_get_sr=%p", reinterpret_cast<void*>(fn_get_sr));
-    int count = 0;
-    void* st;
-    st = shadowhook_hook_sym_name("libaudioclient.so", sym_read,
-                                  reinterpret_cast<void*>(proxy_read),
-                                  reinterpret_cast<void**>(&orig_read));
-    if (st) count++; else LOGW("hook read failed: %s", shadowhook_to_errmsg(shadowhook_get_errno()));
-    st = shadowhook_hook_sym_name("libaudioclient.so", sym_obt_ts,
-                                  reinterpret_cast<void*>(proxy_obtain_ts),
-                                  reinterpret_cast<void**>(&orig_obtain_ts));
-    if (st) count++; else LOGW("hook obtainBuffer(ts) failed: %s", shadowhook_to_errmsg(shadowhook_get_errno()));
-    st = shadowhook_hook_sym_name("libaudioclient.so", sym_obt_ms,
-                                  reinterpret_cast<void*>(proxy_obtain_ms),
-                                  reinterpret_cast<void**>(&orig_obtain_ms));
-    if (st) count++; else LOGW("hook obtainBuffer(ms) failed: %s", shadowhook_to_errmsg(shadowhook_get_errno()));
-    LOGI("mediaserver hooks installed: %d", count);
+    uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
+    const ElfDyn* dyn = nullptr;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dyn = reinterpret_cast<const ElfDyn*>(base + info->dlpi_phdr[i].p_vaddr);
+            break;
+        }
+    }
+    if (!dyn) return 0;
+
+    uintptr_t jmprel = 0, symtab = 0, strtab = 0, rel_addr = 0;
+    size_t pltrelsz = 0, relsz = 0;
+    for (const ElfDyn* d = dyn; d->d_tag != DT_NULL; ++d) {
+        switch (d->d_tag) {
+            case DT_JMPREL:   jmprel = d->d_un.d_ptr; break;
+            case DT_PLTRELSZ: pltrelsz = d->d_un.d_val; break;
+            case DT_SYMTAB:   symtab = d->d_un.d_ptr; break;
+            case DT_STRTAB:   strtab = d->d_un.d_ptr; break;
+#if defined(__arm__)
+            case DT_REL:      rel_addr = d->d_un.d_ptr; break;
+            case DT_RELSZ:    relsz = d->d_un.d_val; break;
+#else
+            case DT_RELA:     rel_addr = d->d_un.d_ptr; break;
+            case DT_RELASZ:   relsz = d->d_un.d_val; break;
+#endif
+        }
+    }
+    if (!symtab || !strtab) return 0;
+    const ElfSym* syms = reinterpret_cast<const ElfSym*>(symtab < base ? base + symtab : symtab);
+    const char* strs   = reinterpret_cast<const char*>(strtab < base ? base + strtab : strtab);
+
+    auto scan_table = [&](uintptr_t tbl_ptr, size_t tbl_bytes) {
+        if (!tbl_ptr || tbl_bytes < sizeof(ElfRel)) return;
+        const ElfRel* rels = reinterpret_cast<const ElfRel*>(tbl_ptr < base ? base + tbl_ptr : tbl_ptr);
+        size_t n = tbl_bytes / sizeof(ElfRel);
+        GotCtx* ctx = static_cast<GotCtx*>(data);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t sidx = VCX_R_SYM(rels[i].r_info);
+            if (sidx == 0) continue;
+            const char* name = strs + syms[sidx].st_name;
+            void** slot = reinterpret_cast<void**>(base + rels[i].r_offset);
+            if (std::strcmp(name, kSymRead) == 0) {
+                if (patch_got_slot(slot, reinterpret_cast<void*>(proxy_read),
+                                   reinterpret_cast<void**>(&orig_read))) {
+                    ctx->count++;
+                    LOGI("GOT hooked read in %s", info->dlpi_name);
+                }
+            } else if (std::strcmp(name, kSymObtTs) == 0) {
+                if (patch_got_slot(slot, reinterpret_cast<void*>(proxy_obtain_ts),
+                                   reinterpret_cast<void**>(&orig_obtain_ts))) {
+                    ctx->count++;
+                    LOGI("GOT hooked obtainBuffer(ts) in %s", info->dlpi_name);
+                }
+            } else if (std::strcmp(name, kSymObtMs) == 0) {
+                if (patch_got_slot(slot, reinterpret_cast<void*>(proxy_obtain_ms),
+                                   reinterpret_cast<void**>(&orig_obtain_ms))) {
+                    ctx->count++;
+                    LOGI("GOT hooked obtainBuffer(ms) in %s", info->dlpi_name);
+                }
+            }
+        }
+    };
+
+    scan_table(jmprel, pltrelsz);
+    scan_table(rel_addr, relsz);
+    return 0;
+}
+
+static void install_hooks() {
+    if (__atomic_exchange_n(&g_hooks_installed, 1, __ATOMIC_ACQ_REL) != 0) return;
+
+    void* h = dlopen("libaudioclient.so", RTLD_NOLOAD);
+    if (!h) h = dlopen("libaudioclient.so", RTLD_LAZY);
+    if (h) {
+        fn_get_sr = reinterpret_cast<GetSampleRateFn>(
+            dlsym(h, "_ZNK7android11AudioRecord16getHalSampleRateEv"));
+        if (!fn_get_sr) {
+            fn_get_sr = reinterpret_cast<GetSampleRateFn>(
+                dlsym(h, "_ZNK7android11AudioRecord13getSampleRateEv"));
+        }
+    }
+
+    GotCtx ctx{0};
+    dl_iterate_phdr(got_iterate_cb, &ctx);
+    LOGI("mediaserver GOT hooks installed: %d (fn_get_sr=%p)",
+         ctx.count, reinterpret_cast<void*>(fn_get_sr));
 }
 
 }  // namespace
 
 static void* vcx_media_init_thread(void*) {
-    // Wait for __loader_android_dlopen_ext to return & release linker lock
-    usleep(80000);
+    usleep(50000);
     install_hooks();
     return nullptr;
 }
