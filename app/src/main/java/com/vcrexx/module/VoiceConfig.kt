@@ -24,16 +24,16 @@ enum class VoicePreset(
     NORMAL(
         "normal", "Normal",
         1.00f, 0.00f, 75f,
-        0.0f, 0.0f, 0.0f,
+        0.00f, 0.00f, 0.00f,
         0.00f, 0.00f, 0.00f,
         1.00f, 1.00f, -55f
     ),
     COWOK(
         "cowok", "Cowok Berat",
-        0.80f, -2.40f, 70f,
-        2.25f, 1.50f, 0.20f,
+        0.75f, -4.98f, 75f,
         0.00f, 0.00f, 0.00f,
-        1.02f, 1.00f, -55f
+        0.00f, 0.00f, 0.00f,
+        1.00f, 1.00f, -55f
     ),
     CEWEK(
         "cewek", "Cewek",
@@ -44,74 +44,11 @@ enum class VoicePreset(
     ),
     ROBOT(
         "robot", "Robot",
-        1.00f, -0.60f, 80f,
-        0.2f, 1.3f, 0.3f,
-        0.14f, 0.18f, 0.02f,
+        1.00f, 0.00f, 75f,
+        0.00f, 0.00f, 0.00f,
+        0.00f, 0.00f, 0.00f,
         1.00f, 1.00f, -55f,
-        flatten = true, flatHz = 145f
-    ),
-    ANIME(
-        "anime", "Anime",
-        1.68f, 2.70f, 90f,
-        -1.2f, 1.1f, 0.8f,
-        0.00f, 0.00f, 0.02f,
-        1.00f, 1.00f, -55f
-    ),
-    RADIO(
-        "radio", "Radio",
-        1.00f, 0.40f, 90f,
-        -0.7f, 1.8f, -0.6f,
-        0.00f, 0.82f, 0.01f,
-        1.00f, 1.00f, -55f
-    ),
-    HORROR(
-        "horror", "Horror",
-        0.78f, -2.40f, 70f,
-        1.6f, 0.2f, -0.3f,
-        0.04f, 0.00f, 0.38f,
-        1.02f, 1.00f, -55f
-    ),
-    SMALL_CREATURE(
-        "creature", "Small Creature",
-        1.75f, 5.50f, 120f,
-        -2.50f, 1.75f, -3.00f,
-        0.00f, 0.00f, 0.00f,
-        1.00f, 1.05f, -55f
-    ),
-    HELIUM(
-        "helium", "Helium",
-        1.41f, 2.00f, 150f,
-        -6.00f, 2.00f, 0.00f,
-        0.00f, 0.00f, 0.00f,
-        1.00f, 1.00f, -55f
-    ),
-    ANONYMOUS(
-        "anonymous", "Anonymous",
-        0.89f, -1.50f, 75f,
-        0.00f, 0.00f, -3.00f,
-        0.00f, 0.00f, 0.00f,
-        1.00f, 1.00f, -48f
-    ),
-    STUDIO_WARM(
-        "studio_warm", "Studio Warm",
-        1.00f, 0.00f, 70f,
-        2.00f, 0.00f, -1.50f,
-        0.00f, 0.00f, 0.06f,
-        1.00f, 1.18f, -48f
-    ),
-    DARTH_VADER(
-        "darth_vader", "Darth Vader",
-        0.67f, -2.50f, 70f,
-        0.00f, -6.00f, -6.00f,
-        0.00f, 0.00f, 0.08f,
-        1.00f, 1.45f, -45f
-    ),
-    NATURAL_MASK(
-        "natural_mask", "Natural Mask",
-        1.16f, -1.80f, 70f,
-        2.00f, -2.00f, -1.00f,
-        0.00f, 0.00f, 0.05f,
-        1.00f, 1.35f, -50f
+        flatten = true, flatHz = 86f
     ),
     BAVIUX_MINION(
         "baviux_minion", "Minion Baviux",

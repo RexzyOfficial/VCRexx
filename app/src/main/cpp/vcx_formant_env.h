@@ -737,4 +737,157 @@ class FormantEnvShifter {
   float semitones_ = 0.0f;
 };
 
+// -----------------------------------------------------------------------------
+// ZeroPhaseRobot: STFT zero-phase robotizer (matches ffmpeg afftfilt
+//   real='hypot(re,im)':imag='0':win_size=512:overlap=0.5 @ 22.05 kHz -> ~86 Hz)
+//   Uses (-1)^k bin alternation so the zero-phase pulse sits at Hann center.
+// -----------------------------------------------------------------------------
+class ZeroPhaseRobot {
+ public:
+  void init(float fs) {
+    sr_ = std::max(8000, std::min(48000, static_cast<int>(std::lround(fs))));
+    // Target ~86.13 Hz hop frequency (11.61 ms hop, 23.22 ms window)
+    int targetHop = std::max(64, static_cast<int>(std::lround(sr_ / 86.1328125)));
+    hop_ = findSmoothHop(targetHop);
+    nFft_ = hop_ * 2;
+    m_ = nFft_ / 2;
+    nb_ = m_ + 1;
+
+    win_.resize(nFft_);
+    win2_.resize(nFft_);
+    for (int i = 0; i < nFft_; ++i) {
+      win_[i] = 0.5 - 0.5 * std::cos(2.0 * kPiD * i / nFft_);
+      win2_[i] = win_[i] * win_[i];
+    }
+    den_.assign(hop_, 0.0);
+    for (int i = 0; i < nFft_; i += hop_) {
+      int lim = std::min(hop_, nFft_ - i);
+      for (int k = 0; k < lim; ++k) den_[k] += win2_[i + k];
+    }
+    for (int k = 0; k < hop_; ++k) {
+      if (den_[k] < 1e-8) den_[k] = 1e-8;
+    }
+
+    rfft_.init(nFft_);
+    ringSize_ = nextPow2(nFft_ * 2) << 1;
+    mask_ = ringSize_ - 1;
+    ring_.assign(ringSize_, 0.0f);
+    acc_.assign(nFft_, 0.0);
+    outQCap_ = nextPow2(nFft_) << 2;
+    outQ_.assign(outQCap_, 0.0f);
+    yBuf_.assign(std::max(2048, nFft_), 0.0f);
+    fr_.assign(nFft_, 0.0);
+    sRe_.assign(nb_, 0.0);
+    sIm_.assign(nb_, 0.0);
+    reset();
+  }
+
+  void reset() {
+    std::fill(ring_.begin(), ring_.end(), 0.0f);
+    std::fill(acc_.begin(), acc_.end(), 0.0);
+    total_ = 0;
+    nextEnd_ = hop_;
+    qHead_ = 0;
+    qLen_ = 0;
+  }
+
+  float robotHz() const { return static_cast<float>(sr_) / static_cast<float>(hop_); }
+
+  void process(float* buf, int len) {
+    if (len <= 0 || nFft_ == 0) return;
+    if (len > static_cast<int>(yBuf_.size())) len = static_cast<int>(yBuf_.size());
+
+    int i = 0;
+    while (i < len) {
+      int need = static_cast<int>(nextEnd_ - total_);
+      int take = std::min(need, len - i);
+      int p = static_cast<int>(total_ & mask_);
+      for (int k = 0; k < take; ++k) {
+        float v = buf[i + k];
+        ring_[p] = std::isfinite(v) ? v : 0.0f;
+        p = (p + 1) & mask_;
+      }
+      total_ += take;
+      i += take;
+      if (total_ == nextEnd_) {
+        computeFrame(nextEnd_);
+        nextEnd_ += hop_;
+      }
+    }
+
+    if (qLen_ < len) {
+      int miss = len - qLen_;
+      for (int k = 0; k < miss; ++k) yBuf_[k] = 0.0f;
+      pop(yBuf_.data(), miss, qLen_);
+    } else {
+      pop(yBuf_.data(), 0, len);
+    }
+    std::memcpy(buf, yBuf_.data(), len * sizeof(float));
+  }
+
+ private:
+  static constexpr double kPiD = 3.14159265358979323846;
+
+  static int nextPow2(int x) {
+    int p = 1;
+    while (p < x) p <<= 1;
+    return p;
+  }
+
+  static int findSmoothHop(int target) {
+    for (int d = 0; d <= 64; ++d) {
+      int cands[2] = {target + d, target - d};
+      for (int c : cands) {
+        if (c >= 64 && (c % 2 == 0) && MixedFft::isSmooth(c)) return c;
+      }
+    }
+    return 256;
+  }
+
+  void pop(float* dst, int at, int n) {
+    for (int k = 0; k < n; ++k) {
+      dst[at + k] = outQ_[qHead_];
+      qHead_ = (qHead_ + 1) % outQCap_;
+    }
+    qLen_ -= n;
+  }
+
+  void computeFrame(int64_t end) {
+    int p = static_cast<int>((end - nFft_) & mask_);
+    for (int i = 0; i < nFft_; ++i) {
+      fr_[i] = ring_[p] * win_[i];
+      p = (p + 1) & mask_;
+    }
+    rfft_.forward(fr_.data(), sRe_.data(), sIm_.data());
+    for (int k = 0; k < nb_; ++k) {
+      double mag = std::sqrt(sRe_[k] * sRe_[k] + sIm_[k] * sIm_[k]);
+      // Alternate sign (-1)^k to center the zero-phase impulse at nFft/2 (Hann peak)
+      sRe_[k] = (k & 1) ? -mag : mag;
+      sIm_[k] = 0.0;
+    }
+    rfft_.inverse(sRe_.data(), sIm_.data(), fr_.data());
+    for (int i = 0; i < nFft_; ++i) acc_[i] += fr_[i] * win_[i];
+
+    if (qLen_ + hop_ <= outQCap_) {
+      int qp = (qHead_ + qLen_) % outQCap_;
+      for (int k = 0; k < hop_; ++k) {
+        float v = static_cast<float>(acc_[k] / den_[k]);
+        outQ_[qp] = std::isfinite(v) ? v : 0.0f;
+        qp = (qp + 1) % outQCap_;
+      }
+      qLen_ += hop_;
+    }
+    std::memmove(acc_.data(), acc_.data() + hop_, (nFft_ - hop_) * sizeof(double));
+    std::memset(acc_.data() + (nFft_ - hop_), 0, hop_ * sizeof(double));
+  }
+
+  int sr_ = 16000, hop_ = 180, nFft_ = 360, m_ = 180, nb_ = 181;
+  std::vector<double> win_, win2_, den_, acc_, fr_, sRe_, sIm_;
+  RealFft rfft_;
+  int ringSize_ = 0, mask_ = 0;
+  std::vector<float> ring_, outQ_, yBuf_;
+  int outQCap_ = 0, qHead_ = 0, qLen_ = 0;
+  int64_t total_ = 0, nextEnd_ = 0;
+};
+
 }  // namespace mm
