@@ -77,6 +77,27 @@ enum class VoicePreset(
         -2.50f, 1.75f, -3.00f,
         0.00f, 0.00f, 0.00f,
         1.00f, 1.05f, -55f
+    ),
+    HELIUM(
+        "helium", "Helium",
+        1.41f, 2.00f, 150f,
+        -6.00f, 2.00f, 0.00f,
+        0.00f, 0.00f, 0.00f,
+        1.00f, 1.00f, -55f
+    ),
+    ANONYMOUS(
+        "anonymous", "Anonymous",
+        0.89f, -1.50f, 75f,
+        0.00f, 0.00f, -3.00f,
+        0.00f, 0.00f, 0.00f,
+        1.00f, 1.00f, -48f
+    ),
+    STUDIO_WARM(
+        "studio_warm", "Studio Warm",
+        1.00f, 0.00f, 70f,
+        2.00f, 0.00f, -1.50f,
+        0.00f, 0.00f, 0.06f,
+        1.00f, 1.18f, -48f
     );
 
     companion object {
