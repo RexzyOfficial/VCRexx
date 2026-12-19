@@ -110,6 +110,9 @@ static vcx::PsolaShifter g_psola;
 static mm::SolaPitchShifter g_sola;
 static mm::FormantEnvShifter g_formant;
 static mm::ZeroPhaseRobot g_robot_fx;
+static mm::MegaphoneFx g_megaphone_fx;
+static mm::TelephoneFx g_telephone_fx;
+static mm::CaveReverbFx g_cave_fx;
 static mm::SoftCompressor g_comp;
 static mm::EnvelopeLimiter g_limiter;
 static vcx::Biquad g_hpf_in;
@@ -159,6 +162,9 @@ static void init_or_update_dsp(
         g_sola.init(sr);
         g_formant.init(sr, 20, 0.6);
         g_robot_fx.init(sr);
+        g_megaphone_fx.init(sr);
+        g_telephone_fx.init(sr);
+        g_cave_fx.init(sr);
         g_comp.init(sr, -18.0f, 2.5f);
         g_limiter.init(sr);
         g_hpf_in.reset();
@@ -215,6 +221,9 @@ static void init_or_update_dsp(
         if (flatten_changed) {
             if (flatten) {
                 g_robot_fx.reset();
+                g_megaphone_fx.reset();
+                g_telephone_fx.reset();
+                g_cave_fx.reset();
             } else {
                 g_sola.reset();
                 g_formant.reset();
@@ -282,7 +291,15 @@ static void process_pcm16_buffer(void *buffer, size_t byte_count, float real_sr)
 
         // 2. Hybrid shifter: Robot (flatten=true) stays on PSOLA, all others use MicMask SOLA
         if (flat) {
-            g_robot_fx.process(g_work, n);
+            if (flat_hz >= 350.f) {
+                g_cave_fx.process(g_work, n);
+            } else if (flat_hz >= 250.f) {
+                g_telephone_fx.process(g_work, n);
+            } else if (flat_hz >= 150.f) {
+                g_megaphone_fx.process(g_work, n);
+            } else {
+                g_robot_fx.process(g_work, n);
+            }
         } else {
             g_sola.process(g_work, g_work, n);
             g_formant.process(g_work, n);

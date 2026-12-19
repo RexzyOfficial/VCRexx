@@ -56,6 +56,30 @@ enum class VoicePreset(
         0.00f, 0.00f, 0.00f,
         0.00f, 0.00f, 0.00f,
         1.00f, 1.00f, -55f
+    ),
+    MEGAPHONE(
+        "megaphone", "Megaphone",
+        1.00f, 0.00f, 75f,
+        0.00f, 0.00f, 0.00f,
+        0.00f, 0.00f, 0.00f,
+        1.00f, 1.00f, -55f,
+        flatten = true, flatHz = 200f
+    ),
+    TELEPHONE(
+        "telephone", "Telephone",
+        1.00f, 0.00f, 75f,
+        0.00f, 0.00f, 0.00f,
+        0.00f, 0.00f, 0.00f,
+        1.00f, 1.00f, -55f,
+        flatten = true, flatHz = 300f
+    ),
+    CAVE(
+        "cave", "Cave",
+        1.00f, 0.00f, 75f,
+        0.00f, 0.00f, 0.00f,
+        0.00f, 0.00f, 0.00f,
+        1.00f, 1.00f, -55f,
+        flatten = true, flatHz = 400f
     );
 
     companion object {
@@ -149,7 +173,7 @@ data class VoiceConfig(
             makeupGain = prefs.getFloat(KEY_MAKEUP_GAIN, 1.00f).coerceIn(0.50f, 2.00f),
             noiseGateDb = prefs.getFloat(KEY_GATE_DB, -55f).coerceIn(-60f, -30f),
             flatten = prefs.getBoolean(KEY_FLATTEN, false),
-            flatHz = prefs.getFloat(KEY_FLAT_HZ, 115f).coerceIn(75f, 200f)
+            flatHz = prefs.getFloat(KEY_FLAT_HZ, 115f).coerceIn(75f, 500f)
         )
 
         fun writeToPrefs(prefs: SharedPreferences, cfg: VoiceConfig) {

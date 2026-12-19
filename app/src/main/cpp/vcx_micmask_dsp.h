@@ -33,6 +33,29 @@ struct Biquad {
     a1 = (-2.f * c) / a0;
     a2 = (1.f - al) / a0;
   }
+  void highpass(float fs, float fc, float q = 0.70710678f) {
+    fc = std::max(20.f, std::min(fc, 0.45f * fs));
+    const float w = 2.f * kPi * fc / fs;
+    const float c = cosf(w), al = sinf(w) / (2.f * q);
+    const float a0 = 1.f + al;
+    b0 = ((1.f + c) * 0.5f) / a0;
+    b1 = -(1.f + c) / a0;
+    b2 = b0;
+    a1 = (-2.f * c) / a0;
+    a2 = (1.f - al) / a0;
+  }
+  void peaking(float fs, float fc, float q, float gainDb) {
+    fc = std::max(20.f, std::min(fc, 0.45f * fs));
+    const float A = powf(10.f, gainDb / 40.f);
+    const float w = 2.f * kPi * fc / fs;
+    const float c = cosf(w), al = sinf(w) / (2.f * q);
+    const float a0 = 1.f + al / A;
+    b0 = (1.f + al * A) / a0;
+    b1 = (-2.f * c) / a0;
+    b2 = (1.f - al * A) / a0;
+    a1 = (-2.f * c) / a0;
+    a2 = (1.f - al / A) / a0;
+  }
   inline float process(float x) {
     const float y = b0 * x + z1;
     z1 = b1 * x - a1 * y + z2;
@@ -327,6 +350,105 @@ class EnvelopeLimiter {
     return (s < 0.f) ? -y : y;
   }
   float atk_ = 0.9f, rel_ = 0.999f, env_ = 0.f, g_ = 1.f;
+};
+
+// -----------------------------------------------------------------------------
+// 4. MegaphoneFx (matched to user-verified tes_mega_hard.mp3)
+//    HPF 450 Hz + LPF 3800 Hz + horn peak 1800 Hz (+8 dB, Q=1.5)
+//    + 22 dB hard-clip + -2 dB output trim
+// -----------------------------------------------------------------------------
+class MegaphoneFx {
+ public:
+  void init(float fs) {
+    hp_.highpass(fs, 450.f, 0.70710678f);
+    lp_.lowpass(fs, 3800.f, 0.70710678f);
+    horn_.peaking(fs, 1800.f, 1.5f, 8.0f);
+    drive_ = powf(10.f, 22.0f / 20.0f);
+    trim_ = powf(10.f, -2.0f / 20.0f);
+    reset();
+  }
+  void reset() { hp_.reset(); lp_.reset(); horn_.reset(); }
+  void process(float* buf, int n) {
+    for (int i = 0; i < n; ++i) {
+      float x = horn_.process(lp_.process(hp_.process(buf[i]))) * drive_;
+      if (x > 1.0f) x = 1.0f;
+      else if (x < -1.0f) x = -1.0f;
+      buf[i] = x * trim_;
+    }
+  }
+ private:
+  Biquad hp_, lp_, horn_;
+  float drive_ = 12.589f, trim_ = 0.794f;
+};
+
+// -----------------------------------------------------------------------------
+// 5. TelephoneFx (matched to user-verified tes_telephone.mp3)
+//    4th-order HPF 1800 Hz (2x biquad) + LPF 5800 Hz + 16 dB makeup
+// -----------------------------------------------------------------------------
+class TelephoneFx {
+ public:
+  void init(float fs) {
+    hp1_.highpass(fs, 1800.f, 0.70710678f);
+    hp2_.highpass(fs, 1800.f, 0.70710678f);
+    lp_.lowpass(fs, 5800.f, 0.70710678f);
+    gain_ = powf(10.f, 16.0f / 20.0f);
+    reset();
+  }
+  void reset() { hp1_.reset(); hp2_.reset(); lp_.reset(); }
+  void process(float* buf, int n) {
+    for (int i = 0; i < n; ++i) {
+      float x = lp_.process(hp2_.process(hp1_.process(buf[i]))) * gain_;
+      if (x > 0.95f) x = 0.95f;
+      else if (x < -0.95f) x = -0.95f;
+      buf[i] = x;
+    }
+  }
+ private:
+  Biquad hp1_, hp2_, lp_;
+  float gain_ = 6.31f;
+};
+
+// -----------------------------------------------------------------------------
+// 6. CaveReverbFx (matched to user-verified tes_cave.mp3)
+//    Multi-tap echo matching ffmpeg aecho=0.8:0.78:60|120|210|330|470:0.45|0.35|0.25|0.18|0.10
+// -----------------------------------------------------------------------------
+class CaveReverbFx {
+ public:
+  void init(float fs) {
+    sr_ = std::max(8000.f, std::min(48000.f, fs));
+    static constexpr float kMs[5] = {60.f, 120.f, 210.f, 330.f, 470.f};
+    static constexpr float kDc[5] = {0.45f, 0.35f, 0.25f, 0.18f, 0.10f};
+    for (int t = 0; t < 5; ++t) {
+      int d = static_cast<int>(sr_ * kMs[t] * 0.001f);
+      taps_[t] = std::max(1, std::min(kBufSize - 1, d));
+      gains_[t] = kDc[t];
+    }
+    reset();
+  }
+  void reset() {
+    std::memset(buf_, 0, sizeof(buf_));
+    w_ = 0;
+  }
+  void process(float* data, int n) {
+    for (int i = 0; i < n; ++i) {
+      const float x = data[i];
+      buf_[w_] = x;
+      float wet = 0.f;
+      for (int t = 0; t < 5; ++t) {
+        wet += buf_[(w_ - taps_[t]) & kMask] * gains_[t];
+      }
+      w_ = (w_ + 1) & kMask;
+      data[i] = (x * 0.80f + wet * 0.65f) * 0.78f;
+    }
+  }
+ private:
+  static constexpr int kBufSize = 32768;
+  static constexpr int kMask = kBufSize - 1;
+  float sr_ = 16000.f;
+  float buf_[kBufSize] = {0};
+  int w_ = 0;
+  int taps_[5] = {960, 1920, 3360, 5280, 7520};
+  float gains_[5] = {0.45f, 0.35f, 0.25f, 0.18f, 0.10f};
 };
 
 }  // namespace mm
