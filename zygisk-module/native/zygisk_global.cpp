@@ -659,9 +659,23 @@ static void maybe_refresh_cfg() {
     }
 }
 
-static void process_pcm16_buffer(void* buffer, size_t byte_count, float real_sr) {
+static inline int64_t now_ns() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+static int g_dbg_calls[4] = {0, 0, 0, 0};   // 0=read 1=obtain_ts 2=obtain_ms
+static int g_dbg_skips = 0;
+
+static void process_pcm16_buffer(void* buffer, size_t byte_count, float real_sr, int tag) {
     if (!buffer || byte_count < 2 || byte_count > 131072) return;
-    pthread_mutex_lock(&g_dsp_mutex);
+    // Never block the audio/UI path: if another thread is in the DSP, skip this buffer.
+    if (pthread_mutex_trylock(&g_dsp_mutex) != 0) {
+        int k = __atomic_add_fetch(&g_dbg_skips, 1, __ATOMIC_RELAXED);
+        if (k <= 3 || k % 200 == 0) LOGW("dsp busy, skipped buffer (skips=%d tag=%d)", k, tag);
+        return;
+    }
     maybe_refresh_cfg();
     if (!g_cached_cfg.enabled) {
         pthread_mutex_unlock(&g_dsp_mutex);
@@ -672,8 +686,19 @@ static void process_pcm16_buffer(void* buffer, size_t byte_count, float real_sr)
     }
     const float sr = (real_sr >= 8000.f && real_sr <= 48000.f) ? real_sr : 16000.f;
     g_last_sr = sr;
+    const int64_t t0 = now_ns();
     g_engine->process(buffer, byte_count, sr, g_cached_cfg);
+    const int64_t dt_us = (now_ns() - t0) / 1000;
     pthread_mutex_unlock(&g_dsp_mutex);
+
+    int n = __atomic_add_fetch(&g_dbg_calls[tag & 3], 1, __ATOMIC_RELAXED);
+    // audio time of this buffer in us (16-bit mono assumed) for comparison with dt_us
+    const int64_t audio_us = static_cast<int64_t>(byte_count / 2) * 1000000LL / static_cast<int64_t>(sr);
+    if (n <= 3 || n % 200 == 0 || dt_us > audio_us) {
+        LOGI("dsp tag=%d n=%d bytes=%zu sr=%.0f dt_us=%lld audio_us=%lld%s",
+             tag, n, byte_count, sr, (long long)dt_us, (long long)audio_us,
+             dt_us > audio_us ? " SLOW(>realtime)" : "");
+    }
 }
 
 using AudioRecordReadFn = ssize_t (*)(void* thiz, void* buffer, size_t userSize, bool blocking);
@@ -698,31 +723,36 @@ static inline float query_sr(const void* thiz) {
 }
 
 static ssize_t proxy_read(void* thiz, void* buffer, size_t userSize, bool blocking) {
-    SHADOWHOOK_STACK_SCOPE();
-    bool prev = t_in_dsp;
+    const bool nested = t_in_dsp;
     t_in_dsp = true;
-    ssize_t ret = SHADOWHOOK_CALL_PREV(proxy_read, thiz, buffer, userSize, blocking);
-    t_in_dsp = prev;
-    if (ret >= 2 && buffer) process_pcm16_buffer(buffer, static_cast<size_t>(ret), query_sr(thiz));
+    if (!orig_read) { t_in_dsp = nested; return -1; }
+    ssize_t ret = orig_read(thiz, buffer, userSize, blocking);
+    t_in_dsp = nested;
+    if (!nested && ret >= 2 && buffer)
+        process_pcm16_buffer(buffer, static_cast<size_t>(ret), query_sr(thiz), 0);
     return ret;
 }
 
 static int32_t proxy_obtain_ts(void* thiz, AudioRecordBuffer* ab,
                                const struct timespec* req, struct timespec* el, size_t* nc) {
-    SHADOWHOOK_STACK_SCOPE();
-    int32_t st = SHADOWHOOK_CALL_PREV(proxy_obtain_ts, thiz, ab, req, el, nc);
-    if (!t_in_dsp && st == 0 && ab && ab->raw && ab->size >= 2) {
-        process_pcm16_buffer(ab->raw, ab->size, query_sr(thiz));
-    }
+    const bool nested = t_in_dsp;
+    t_in_dsp = true;
+    if (!orig_obtain_ts) { t_in_dsp = nested; return -1; }
+    int32_t st = orig_obtain_ts(thiz, ab, req, el, nc);
+    t_in_dsp = nested;
+    if (!nested && st == 0 && ab && ab->raw && ab->size >= 2)
+        process_pcm16_buffer(ab->raw, ab->size, query_sr(thiz), 1);
     return st;
 }
 
 static int32_t proxy_obtain_ms(void* thiz, AudioRecordBuffer* ab, int32_t wc, size_t* nc) {
-    SHADOWHOOK_STACK_SCOPE();
-    int32_t st = SHADOWHOOK_CALL_PREV(proxy_obtain_ms, thiz, ab, wc, nc);
-    if (!t_in_dsp && st == 0 && ab && ab->raw && ab->size >= 2) {
-        process_pcm16_buffer(ab->raw, ab->size, query_sr(thiz));
-    }
+    const bool nested = t_in_dsp;
+    t_in_dsp = true;
+    if (!orig_obtain_ms) { t_in_dsp = nested; return -1; }
+    int32_t st = orig_obtain_ms(thiz, ab, wc, nc);
+    t_in_dsp = nested;
+    if (!nested && st == 0 && ab && ab->raw && ab->size >= 2)
+        process_pcm16_buffer(ab->raw, ab->size, query_sr(thiz), 2);
     return st;
 }
 
