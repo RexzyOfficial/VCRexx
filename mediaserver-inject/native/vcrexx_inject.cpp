@@ -90,26 +90,45 @@ static uintptr_t find_module_base_exact(pid_t pid, const char* lib_file) {
     return addr;
 }
 
-static uintptr_t find_remote_func(pid_t pid, const char* lib_name, void* local_func) {
-    Dl_info info{};
+static uintptr_t find_remote_func(pid_t pid, const char* /*lib_name*/, void* local_func) {
+    uintptr_t target = reinterpret_cast<uintptr_t>(local_func);
+#if defined(__arm__)
+    uintptr_t lookup = target & ~1U;
+#else
+    uintptr_t lookup = target;
+#endif
+    FILE* f = std::fopen("/proc/self/maps", "r");
+    if (!f) return 0;
+    char line[512];
+    char match_name[128] = {0};
     uintptr_t local_base = 0;
-    const char* match_name = lib_name;
-    if (dladdr(local_func, &info) && info.dli_fbase) {
-        local_base = reinterpret_cast<uintptr_t>(info.dli_fbase);
-        if (info.dli_fname) {
-            const char* slash = std::strrchr(info.dli_fname, '/');
-            if (slash) match_name = slash + 1;
+    bool found = false;
+    while (std::fgets(line, sizeof(line), f)) {
+        unsigned long long s = 0, e = 0, off = 0;
+        if (std::sscanf(line, "%llx-%llx %*s %llx", &s, &e, &off) != 3) continue;
+        if (lookup >= s && lookup < e) {
+            // Take the filename at end of line
+            size_t l = std::strlen(line);
+            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+            const char* slash = std::strrchr(line, '/');
+            if (!slash) break;
+            std::strncpy(match_name, slash + 1, sizeof(match_name) - 1);
+            // Load base = segment start - file offset
+            local_base = static_cast<uintptr_t>(s - off);
+            found = true;
+            break;
         }
-    } else {
-        local_base = find_module_base_exact(0, lib_name);
     }
+    std::fclose(f);
+    if (!found || match_name[0] == '\0') return 0;
+
     uintptr_t remote_base = find_module_base_exact(pid, match_name);
-    if (!local_base || !remote_base) return 0;
-    uintptr_t off = reinterpret_cast<uintptr_t>(local_func) - local_base;
-    uintptr_t res = remote_base + off;
+    if (!remote_base) return 0;
+    uintptr_t sym_off = target - local_base;
+    uintptr_t res = remote_base + sym_off;
     std::printf("[*] sym %s: local=%p base=%p off=0x%lx -> remote=%p (rbase=%p)\n",
                 match_name, local_func, reinterpret_cast<void*>(local_base),
-                static_cast<unsigned long>(off), reinterpret_cast<void*>(res),
+                static_cast<unsigned long>(sym_off), reinterpret_cast<void*>(res),
                 reinterpret_cast<void*>(remote_base));
     return res;
 }
