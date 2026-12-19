@@ -449,9 +449,11 @@ struct GotCtx {
 
 static int got_iterate_cb(struct dl_phdr_info* info, size_t, void* data) {
     if (!info || !info->dlpi_name) return 0;
-    // Hook AudioRecord imports in stagefright / mediaplayerservice (skip self & audioclient)
-    if (!std::strstr(info->dlpi_name, "libstagefright.so") &&
-        !std::strstr(info->dlpi_name, "libmediaplayerservice.so")) {
+    // Skip self, libaudioclient (provider), and kernel vdso/empty names
+    if (info->dlpi_name[0] == '\0' ||
+        std::strstr(info->dlpi_name, "libvcrexx_media.so") ||
+        std::strstr(info->dlpi_name, "libaudioclient.so") ||
+        std::strstr(info->dlpi_name, "vdso")) {
         return 0;
     }
 
