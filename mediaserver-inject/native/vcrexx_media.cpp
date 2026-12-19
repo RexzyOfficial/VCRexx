@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 #include <pthread.h>
+#include <unistd.h>
 
 #include "vcx_dsp.h"
 #include "vcx_micmask_dsp.h"
@@ -455,7 +456,17 @@ static void install_hooks() {
 
 }  // namespace
 
+static void* vcx_media_init_thread(void*) {
+    // Wait for __loader_android_dlopen_ext to return & release linker lock
+    usleep(80000);
+    install_hooks();
+    return nullptr;
+}
+
 __attribute__((constructor))
 static void vcx_media_ctor() {
-    install_hooks();
+    pthread_t th;
+    if (pthread_create(&th, nullptr, vcx_media_init_thread, nullptr) == 0) {
+        pthread_detach(th);
+    }
 }
