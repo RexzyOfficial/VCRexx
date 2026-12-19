@@ -15,6 +15,7 @@
 #include <ctime>
 
 #include "vcx_dsp.h"
+#include "vcx_micmask_dsp.h"
 
 #define TAG "VCRexxNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -105,6 +106,9 @@ static float g_last_flat_hz = -1.f;
 
 static vcx::VoiceGate g_voice_gate;
 static vcx::PsolaShifter g_psola;
+static mm::SolaPitchShifter g_sola;
+static mm::SoftCompressor g_comp;
+static mm::EnvelopeLimiter g_limiter;
 static vcx::Biquad g_hpf_in;
 static vcx::Biquad g_lpf_anti;
 static vcx::Biquad g_radio_hp;
@@ -149,6 +153,9 @@ static void init_or_update_dsp(
         gc.maxFloor = 0.015f;
         g_voice_gate.init(sr, gc);
         g_psola.init(sr, 65.f, 520.f);
+        g_sola.init(sr);
+        g_comp.init(sr, -18.0f, 2.5f);
+        g_limiter.init(sr);
         g_hpf_in.reset();
         float lpf_hz = std::fmin(0.44f * sr, (sr > 24000.f) ? 9500.f : 7000.f);
         g_lpf_anti.lowpass(sr, lpf_hz, 0.7071f);
@@ -167,7 +174,7 @@ static void init_or_update_dsp(
         g_last_gate = gate_min;
         g_last_pitch = -1.f;
         g_last_flat_hz = -1.f;
-        LOGI("Initialized PSOLA DSP for sr=%.0f Hz (latency=%d samples)", sr, g_psola.latencySamples());
+        LOGI("Initialized Hybrid DSP (MicMask SOLA + Robot PSOLA) for sr=%.0f Hz (psola_lat=%d)", sr, g_psola.latencySamples());
     } else if (std::fabs(gate_min - g_last_gate) > 0.0001f) {
         g_last_gate = gate_min;
         vcx::VoiceGate::Config gc;
@@ -186,12 +193,17 @@ static void init_or_update_dsp(
         std::fabs(pitch - g_last_pitch) > 0.005f ||
         flatten != g_last_flatten ||
         std::fabs(flat_hz - g_last_flat_hz) > 0.5f) {
+        bool flatten_changed = (flatten != g_last_flatten);
         g_last_formant = formant_st;
         g_last_pitch = pitch;
         g_last_flatten = flatten;
         g_last_flat_hz = flat_hz;
         float rf = std::pow(2.0f, formant_st / 12.0f);
         g_psola.setParams(pitch, rf, flatten ? 1.0f : 0.0f, flat_hz);
+        g_sola.setRatio(pitch);
+        if (flatten_changed && !flatten) {
+            g_sola.reset();
+        }
     }
 
     if (std::fabs(hpf_hz - g_last_hpf) > 0.5f) {
@@ -252,8 +264,12 @@ static void process_pcm16_buffer(void *buffer, size_t byte_count, float real_sr)
             g_work[i] = g_voice_gate.process(x);
         }
 
-        // 2. PsolaShifter (decoupled pitch & formant + optional monotone flatten)
-        g_psola.process(g_work, g_work, n);
+        // 2. Hybrid shifter: Robot (flatten=true) stays on PSOLA, all others use MicMask SOLA
+        if (flat) {
+            g_psola.process(g_work, g_work, n);
+        } else {
+            g_sola.process(g_work, g_work, n);
+        }
 
         // 3. EQ bank -> anti-hiss LPF -> parallel ring mod -> parallel radio -> echo -> soft limiter
         int echo_delay = static_cast<int>(sr * 0.22f);
@@ -295,9 +311,10 @@ static void process_pcm16_buffer(void *buffer, size_t byte_count, float real_sr)
                 g_echo_w = (g_echo_w + 1) & ECHO_BUF_MASK;
             }
 
-            // Post-DSP makeup gain right BEFORE soft limiter (prevents hard clipping)
+            // MicMask SoftCompressor -> smooth makeup gain -> EnvelopeLimiter + C1 softClip
+            y = g_comp.process(y);
             g_makeup_smooth += 0.01f * (makeup - g_makeup_smooth);
-            float out = soft_limit(y * g_makeup_smooth);
+            float out = g_limiter.process(y * g_makeup_smooth);
             int v = static_cast<int>(out * 32767.0f);
             if (v > 32767) v = 32767;
             if (v < -32768) v = -32768;
@@ -522,7 +539,7 @@ extern "C" [[gnu::visibility("default")]] [[gnu::used]]
 NativeOnModuleLoaded native_init(const NativeAPIEntries *entries) {
     if (!entries || !entries->hook_func) return nullptr;
     g_hook_func = entries->hook_func;
-    LOGI("native_init called (version=%u, PSOLA engine)", entries->version);
+    LOGI("native_init called (version=%u, Hybrid MicMask SOLA + PSOLA engine)", entries->version);
     try_hook_audioclient(nullptr);
     return on_library_loaded;
 }
