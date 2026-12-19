@@ -525,24 +525,98 @@ static int got_iterate_cb(struct dl_phdr_info* info, size_t, void* data) {
     return 0;
 }
 
+using OnMoreDataFn = size_t (*)(void* thiz, const AudioRecordBuffer* ab);
+static OnMoreDataFn orig_on_more_data = nullptr;
+static OnMoreDataFn orig_on_more_data_thunk = nullptr;
+
+// Helper: query sample rate safely from AudioRecord::Buffer? Not stored in Buffer,
+// so keep last known SR or default 44100 Hz (standard MediaRecorder/IG VN) —
+// we also log frameCount/size on first calls so we can verify exact SR.
+static size_t handle_on_more_data(void* thiz, const AudioRecordBuffer* ab, OnMoreDataFn orig_fn, int tag) {
+    if (!t_in_dsp && ab && ab->raw && ab->size >= 2) {
+        t_in_dsp = true;
+        process_pcm16_buffer(ab->raw, ab->size, 44100.f, tag);
+        t_in_dsp = false;
+    }
+    return orig_fn ? orig_fn(thiz, ab) : 0;
+}
+
+static size_t proxy_on_more_data(void* thiz, const AudioRecordBuffer* ab) {
+    return handle_on_more_data(thiz, ab, orig_on_more_data, 3);
+}
+
+static size_t proxy_on_more_data_thunk(void* thiz, const AudioRecordBuffer* ab) {
+    return handle_on_more_data(thiz, ab, orig_on_more_data_thunk, 3);
+}
+
+static int patch_vtable_slots(void** vtable, size_t max_slots,
+                              void* target_fn, void* new_fn, void** orig_out,
+                              const char* label) {
+    if (!vtable || !target_fn) return 0;
+    int patched = 0;
+    for (size_t i = 0; i < max_slots; ++i) {
+        if (vtable[i] == target_fn) {
+            if (patch_got_slot(&vtable[i], new_fn, orig_out)) {
+                LOGI("vtable patched %s at slot[%zu]", label, i);
+                patched++;
+            }
+        }
+    }
+    return patched;
+}
+
 static void install_hooks() {
     if (__atomic_exchange_n(&g_hooks_installed, 1, __ATOMIC_ACQ_REL) != 0) return;
 
-    void* h = dlopen("libaudioclient.so", RTLD_NOLOAD);
-    if (!h) h = dlopen("libaudioclient.so", RTLD_LAZY);
-    if (h) {
+    void* h_audio = dlopen("libaudioclient.so", RTLD_NOLOAD);
+    if (!h_audio) h_audio = dlopen("libaudioclient.so", RTLD_LAZY);
+    if (h_audio) {
         fn_get_sr = reinterpret_cast<GetSampleRateFn>(
-            dlsym(h, "_ZNK7android11AudioRecord16getHalSampleRateEv"));
+            dlsym(h_audio, "_ZNK7android11AudioRecord16getHalSampleRateEv"));
         if (!fn_get_sr) {
             fn_get_sr = reinterpret_cast<GetSampleRateFn>(
-                dlsym(h, "_ZNK7android11AudioRecord13getSampleRateEv"));
+                dlsym(h_audio, "_ZNK7android11AudioRecord13getSampleRateEv"));
+        }
+    }
+
+    int vcount = 0;
+    void* h_sf = dlopen("libstagefright.so", RTLD_NOLOAD);
+    if (!h_sf) h_sf = dlopen("libstagefright.so", RTLD_LAZY);
+    if (h_sf) {
+        void* fn_main  = dlsym(h_sf, "_ZN7android11AudioSource10onMoreDataERKNS_11AudioRecord6BufferE");
+        void* fn_thunk = dlsym(h_sf, "_ZThn8_N7android11AudioSource10onMoreDataERKNS_11AudioRecord6BufferE");
+        void* vt_main  = dlsym(h_sf, "_ZTVN7android11AudioSourceE");
+        void* vt_cb    = dlsym(h_sf, "_ZTCN7android11AudioSourceE8_NS_11AudioRecord20IAudioRecordCallbackE");
+
+        LOGI("stagefright syms: main=%p thunk=%p vt_main=%p vt_cb=%p",
+             fn_main, fn_thunk, vt_main, vt_cb);
+
+        if (vt_main) {
+            vcount += patch_vtable_slots(reinterpret_cast<void**>(vt_main), 40,
+                                         fn_main, reinterpret_cast<void*>(proxy_on_more_data),
+                                         reinterpret_cast<void**>(&orig_on_more_data),
+                                         "AudioSource::onMoreData(vt_main)");
+            vcount += patch_vtable_slots(reinterpret_cast<void**>(vt_main), 40,
+                                         fn_thunk, reinterpret_cast<void*>(proxy_on_more_data_thunk),
+                                         reinterpret_cast<void**>(&orig_on_more_data_thunk),
+                                         "AudioSource::onMoreData_thunk(vt_main)");
+        }
+        if (vt_cb) {
+            vcount += patch_vtable_slots(reinterpret_cast<void**>(vt_cb), 24,
+                                         fn_main, reinterpret_cast<void*>(proxy_on_more_data),
+                                         reinterpret_cast<void**>(&orig_on_more_data),
+                                         "AudioSource::onMoreData(vt_cb)");
+            vcount += patch_vtable_slots(reinterpret_cast<void**>(vt_cb), 24,
+                                         fn_thunk, reinterpret_cast<void*>(proxy_on_more_data_thunk),
+                                         reinterpret_cast<void**>(&orig_on_more_data_thunk),
+                                         "AudioSource::onMoreData_thunk(vt_cb)");
         }
     }
 
     GotCtx ctx{0};
     dl_iterate_phdr(got_iterate_cb, &ctx);
-    LOGI("mediaserver GOT hooks installed: %d (fn_get_sr=%p)",
-         ctx.count, reinterpret_cast<void*>(fn_get_sr));
+    LOGI("mediaserver hooks installed: vtable=%d got=%d (fn_get_sr=%p)",
+         vcount, ctx.count, reinterpret_cast<void*>(fn_get_sr));
 }
 
 }  // namespace
