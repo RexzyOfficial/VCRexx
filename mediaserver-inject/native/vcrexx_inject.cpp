@@ -74,6 +74,19 @@ static uintptr_t find_remote_func(pid_t pid, const char* lib_name, void* local_f
     return remote_base + (reinterpret_cast<uintptr_t>(local_func) - local_base);
 }
 
+static bool ptrace_read_cstr(pid_t pid, uintptr_t addr, char* out, size_t max_len) {
+    if (!addr || !out || max_len == 0) return false;
+    char mem_path[64];
+    std::snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", pid);
+    int fd = open(mem_path, O_RDONLY);
+    if (fd < 0) return false;
+    ssize_t n = pread64(fd, out, max_len - 1, static_cast<off64_t>(addr));
+    close(fd);
+    if (n <= 0) return false;
+    out[n] = '\0';
+    return true;
+}
+
 static bool ptrace_write(pid_t pid, uintptr_t addr, const void* data, size_t len) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
     size_t i = 0;
@@ -329,14 +342,39 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        uintptr_t dl_args[2] = {remote_buf, RTLD_NOW | RTLD_GLOBAL};
+        uintptr_t remote_dlerror = find_remote_func(pid, "libdl.so", reinterpret_cast<void*>(dlerror));
+        uintptr_t remote_loader_dlopen = 0;
+        void* local_loader_dlopen = dlsym(RTLD_DEFAULT, "__loader_dlopen");
+        if (local_loader_dlopen) {
+            remote_loader_dlopen = find_remote_func(pid, "libdl.so", local_loader_dlopen);
+        }
+        uintptr_t caller_addr = find_module_base(pid, "libaudioclient.so");
+        if (!caller_addr) caller_addr = find_module_base(pid, "mediaserver");
+
         uintptr_t handle = 0;
-        bool ok = remote_call(pid, remote_dlopen, dl_args, 2, &handle);
+        bool ok = false;
+        if (remote_loader_dlopen && caller_addr) {
+            uintptr_t ldl_args[3] = {remote_buf, RTLD_NOW | RTLD_GLOBAL, caller_addr};
+            ok = remote_call(pid, remote_loader_dlopen, ldl_args, 3, &handle);
+            std::printf("[*] __loader_dlopen ok=%d handle=%p\n", ok ? 1 : 0, reinterpret_cast<void*>(handle));
+        }
+        if (!handle) {
+            uintptr_t dl_args[2] = {remote_buf, RTLD_NOW | RTLD_GLOBAL};
+            ok = remote_call(pid, remote_dlopen, dl_args, 2, &handle);
+        }
+        char err_buf[256] = {0};
+        if (!handle && remote_dlerror) {
+            uintptr_t err_ptr = 0;
+            if (remote_call(pid, remote_dlerror, nullptr, 0, &err_ptr) && err_ptr) {
+                ptrace_read_cstr(pid, err_ptr, err_buf, sizeof(err_buf));
+            }
+        }
         set_regs(pid, &saved);
         ptrace(PTRACE_DETACH, pid, nullptr, nullptr);
 
         if (!ok || !handle) {
-            std::fprintf(stderr, "[!] Remote dlopen failed (ok=%d handle=%p)\n", ok ? 1 : 0, reinterpret_cast<void*>(handle));
+            std::fprintf(stderr, "[!] Remote dlopen failed (ok=%d handle=%p err='%s')\n",
+                         ok ? 1 : 0, reinterpret_cast<void*>(handle), err_buf[0] ? err_buf : "none");
             return 1;
         }
         std::printf("[+] Injected! handle=%p\n", reinterpret_cast<void*>(handle));
