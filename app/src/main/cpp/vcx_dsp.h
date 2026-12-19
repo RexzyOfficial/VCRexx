@@ -199,7 +199,7 @@ class PsolaShifter {
   static constexpr float kRfMin = 0.80f, kRfMax = 1.40f;
   static constexpr float kPitchMin = 0.60f, kPitchMax = 2.20f;
 
-  void init(float fs, float f0min = 85.f, float f0max = 300.f) {
+  void init(float fs, float f0min = 65.f, float f0max = 520.f) {
     fs_ = fs;
     f0min = std::max(f0min, 65.f);
     decFac_ = std::max(1, (int)lroundf(fs / 4000.f));
@@ -212,7 +212,9 @@ class PsolaShifter {
     t0Default_ = fs / 115.f;
     flatS_ = fs / 110.f;
     const float T0max = fs / f0min;
-    lat_ = (int)ceilf(T0max / kRfMin + 1.5f * T0max + 0.15f * T0max + 12.f);
+    const float trackerLead = 0.5f * (float)(kLw + lagMax_) * (float)decFac_;
+    const float grainLead = T0max / kRfMin;
+    lat_ = (int)ceilf(std::max(trackerLead, grainLead) + 1.5f * T0max + 0.15f * T0max + 12.f);
     for (int i = 0; i <= 1024; ++i) hannTab_[i] = 0.5f + 0.5f * cosf(kPi * (float)i / 1024.f);
     lp900_.lowpass(fs, 900.f);
     reset();
@@ -261,7 +263,7 @@ class PsolaShifter {
   static constexpr int kDecSize = 256, kDecMask = kDecSize - 1;
   static constexpr int kHistSize = 64, kHistMask = kHistSize - 1;
   static constexpr int kChunk = 256;
-  static constexpr int kLw = 64;  // jendela NSDF (sampel decimated, 16 ms)
+  static constexpr int kLw = 96;  // 24 ms @ 4 kHz, lebih stabil untuk F0 rendah
 
   struct Hist { int64_t t; float T0; bool voiced; };
 
@@ -358,7 +360,7 @@ class PsolaShifter {
     }
 
     // --- histeresis voiced/unvoiced
-    const bool strong = conf >= 0.55f, weak = conf >= 0.40f;
+    const bool strong = conf >= 0.52f, weak = conf >= 0.38f;
     if (!voiced_) {
       if (strong) { if (++onCnt_ >= 2) { voiced_ = true; offCnt_ = 0; } } else onCnt_ = 0;
     } else {
@@ -515,17 +517,21 @@ inline float toneToFormant(float tone) { return powf(2.f, 0.5f * tone); }
 
 struct Preset {
   const char* name;
-  float pitch, tone, flatten, flatHz;   // shifter
-  float hpfHz;                          // HPF input
-  float chestDb, presDb, airDb;         // peaking 210 Hz / 2.3 kHz / 4.4 kHz
-  float ringMix, radioMix, echoMix;     // 0..1 (ring max 0.20 !)
+  float pitch, tone, flatten, flatHz;
+  float hpfHz;
+  float chestDb, presDb, airDb;
+  float ringMix, radioMix, echoMix;
+  float inputGain, makeupGain, gateDb;
 };
-//                                   pitch  tone   flat  flatHz hpf  chest pres  air   ring  radio echo
+// tone = formantSt / 6.0f
 constexpr Preset kPresets[] = {
-  {"Cowok Berat",                    0.88f, -0.28f, 0.f,  110.f,  80.f, +1.51f, +0.60f, +0.00f, 0.00f, 0.00f, 0.00f},
-  {"Cewek",                          1.50f, +0.48f, 0.f,  110.f, 125.f, -2.21f, +1.20f, +0.48f, 0.00f, 0.00f, 0.00f},
-  {"Robot",                          1.00f, -0.10f, 1.f,  115.f,  95.f, +0.30f, +1.50f, +0.40f, 0.07f, 0.15f, 0.02f},
-  {"Anime",                          1.62f, +0.42f, 0.f,  110.f, 135.f, -1.93f, +1.05f, +0.42f, 0.00f, 0.00f, 0.03f},
+  {"Normal",       1.00f,  0.000f,  0.f, 115.f, 75.f,  0.0f, 0.0f,  0.0f, 0.00f, 0.00f, 0.00f, 1.00f, 1.00f, -55.f},
+  {"Cowok Berat",  0.90f, -0.200f,  0.f, 115.f, 70.f,  1.8f, 0.4f,  0.0f, 0.00f, 0.00f, 0.00f, 1.03f, 1.00f, -55.f},
+  {"Cewek",        1.55f,  0.400f,  0.f, 115.f, 95.f, -1.4f, 1.2f,  0.6f, 0.00f, 0.00f, 0.00f, 1.02f, 1.00f, -55.f},
+  {"Robot",        1.00f, -0.100f,  1.f, 145.f, 80.f,  0.2f, 1.3f,  0.3f, 0.14f, 0.18f, 0.02f, 1.00f, 1.00f, -55.f},
+  {"Anime",        1.68f,  0.450f,  0.f, 115.f, 90.f, -1.2f, 1.1f,  0.8f, 0.00f, 0.00f, 0.02f, 1.00f, 1.00f, -55.f},
+  {"Radio",        1.00f,  0.0667f, 0.f, 115.f, 90.f, -0.7f, 1.8f, -0.6f, 0.00f, 0.82f, 0.01f, 1.00f, 1.00f, -55.f},
+  {"Horror",       0.78f, -0.400f,  0.f, 115.f, 70.f,  1.6f, 0.2f, -0.3f, 0.04f, 0.00f, 0.38f, 1.02f, 1.00f, -55.f},
 };
 
 /* ---------------------------------------------------------------------------

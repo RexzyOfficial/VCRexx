@@ -23,53 +23,53 @@ enum class VoicePreset(
 ) {
     NORMAL(
         "normal", "Normal",
-        1.00f, 0.00f, 95f,
+        1.00f, 0.00f, 75f,
         0.0f, 0.0f, 0.0f,
         0.00f, 0.00f, 0.00f,
-        1.00f, 1.00f, -54f
+        1.00f, 1.00f, -55f
     ),
     COWOK(
         "cowok", "Cowok Berat",
-        0.88f, -1.68f, 80f,
-        1.5f, 0.6f, 0.0f,
+        0.90f, -1.20f, 70f,
+        1.8f, 0.4f, 0.0f,
         0.00f, 0.00f, 0.00f,
-        1.10f, 1.00f, -52f
+        1.03f, 1.00f, -55f
     ),
     CEWEK(
         "cewek", "Cewek",
-        1.50f, 2.88f, 125f,
-        -2.2f, 1.2f, 0.5f,
+        1.55f, 2.40f, 95f,
+        -1.4f, 1.2f, 0.6f,
         0.00f, 0.00f, 0.00f,
-        1.08f, 1.00f, -52f
+        1.02f, 1.00f, -55f
     ),
     ROBOT(
         "robot", "Robot",
-        1.00f, -0.60f, 95f,
-        0.3f, 1.5f, 0.4f,
-        0.07f, 0.15f, 0.02f,
-        1.08f, 1.00f, -52f,
-        flatten = true, flatHz = 115f
+        1.00f, -0.60f, 80f,
+        0.2f, 1.3f, 0.3f,
+        0.14f, 0.18f, 0.02f,
+        1.00f, 1.00f, -55f,
+        flatten = true, flatHz = 145f
     ),
     ANIME(
         "anime", "Anime",
-        1.62f, 2.52f, 135f,
-        -1.9f, 1.0f, 0.4f,
-        0.00f, 0.00f, 0.03f,
-        1.10f, 1.00f, -52f
+        1.68f, 2.70f, 90f,
+        -1.2f, 1.1f, 0.8f,
+        0.00f, 0.00f, 0.02f,
+        1.00f, 1.00f, -55f
     ),
     RADIO(
         "radio", "Radio",
-        1.00f, 1.20f, 100f,
-        -1.0f, 2.0f, 0.0f,
-        0.00f, 0.95f, 0.02f,
-        1.10f, 1.00f, -50f
+        1.00f, 0.40f, 90f,
+        -0.7f, 1.8f, -0.6f,
+        0.00f, 0.82f, 0.01f,
+        1.00f, 1.00f, -55f
     ),
     HORROR(
         "horror", "Horror",
-        0.68f, -3.30f, 80f,
-        2.5f, 0.5f, 0.0f,
-        0.08f, 0.00f, 0.40f,
-        1.12f, 1.00f, -52f
+        0.78f, -2.40f, 70f,
+        1.6f, 0.2f, -0.3f,
+        0.04f, 0.00f, 0.38f,
+        1.02f, 1.00f, -55f
     );
 
     companion object {
@@ -83,7 +83,7 @@ data class VoiceConfig(
     val preset: String = VoicePreset.NORMAL.id,
     val pitch: Float = 1.00f,
     val formantSt: Float = 0.00f,
-    val hpfHz: Float = 95f,
+    val hpfHz: Float = 75f,
     val chestDb: Float = 0.0f,
     val presDb: Float = 0.0f,
     val airDb: Float = 0.0f,
@@ -92,7 +92,7 @@ data class VoiceConfig(
     val echoMix: Float = 0.00f,
     val gain: Float = 1.00f,
     val makeupGain: Float = 1.00f,
-    val noiseGateDb: Float = -52f,
+    val noiseGateDb: Float = -55f,
     val flatten: Boolean = false,
     val flatHz: Float = 115f
 ) {
@@ -152,7 +152,7 @@ data class VoiceConfig(
             preset = prefs.getString(KEY_PRESET, VoicePreset.NORMAL.id) ?: VoicePreset.NORMAL.id,
             pitch = prefs.getFloat(KEY_PITCH, 1.00f).coerceIn(0.60f, 2.20f),
             formantSt = prefs.getFloat(KEY_FORMANT_ST, 0.00f).coerceIn(-6.0f, 6.0f),
-            hpfHz = prefs.getFloat(KEY_HPF_HZ, 95f).coerceIn(70f, 180f),
+            hpfHz = prefs.getFloat(KEY_HPF_HZ, 75f).coerceIn(70f, 180f),
             chestDb = prefs.getFloat(KEY_CHEST_DB, 0.0f).coerceIn(-6.0f, 6.0f),
             presDb = prefs.getFloat(KEY_PRES_DB, 0.0f).coerceIn(-6.0f, 6.0f),
             airDb = prefs.getFloat(KEY_AIR_DB, 0.0f).coerceIn(-6.0f, 6.0f),
@@ -161,7 +161,7 @@ data class VoiceConfig(
             echoMix = prefs.getFloat(KEY_ECHO, 0.00f).coerceIn(0.0f, 1.0f),
             gain = prefs.getFloat(KEY_GAIN, 1.00f).coerceIn(0.50f, 2.00f),
             makeupGain = prefs.getFloat(KEY_MAKEUP_GAIN, 1.00f).coerceIn(0.50f, 2.00f),
-            noiseGateDb = prefs.getFloat(KEY_GATE_DB, -52f).coerceIn(-60f, -30f),
+            noiseGateDb = prefs.getFloat(KEY_GATE_DB, -55f).coerceIn(-60f, -30f),
             flatten = prefs.getBoolean(KEY_FLATTEN, false),
             flatHz = prefs.getFloat(KEY_FLAT_HZ, 115f).coerceIn(75f, 200f)
         )

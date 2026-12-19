@@ -47,7 +47,7 @@ static std::atomic<bool> g_logged_obtain2{false};
 static std::atomic<bool> g_enabled{false};
 static std::atomic<float> g_pitch{1.0f};
 static std::atomic<float> g_formant_st{0.0f};
-static std::atomic<float> g_hpf_hz{95.0f};
+static std::atomic<float> g_hpf_hz{75.0f};
 static std::atomic<float> g_chest_db{0.0f};
 static std::atomic<float> g_pres_db{0.0f};
 static std::atomic<float> g_air_db{0.0f};
@@ -56,7 +56,7 @@ static std::atomic<float> g_radio{0.0f};
 static std::atomic<float> g_echo{0.0f};
 static std::atomic<float> g_gain{1.0f};
 static std::atomic<float> g_makeup{1.0f};
-static std::atomic<float> g_gate{0.0025f};
+static std::atomic<float> g_gate{0.00177828f}; // -55 dBFS
 static std::atomic<bool> g_flatten{false};
 static std::atomic<float> g_flat_hz{115.0f};
 
@@ -148,15 +148,15 @@ static void init_or_update_dsp(
         gc.learnMs = 0.f;
         gc.maxFloor = 0.015f;
         g_voice_gate.init(sr, gc);
-        g_psola.init(sr, 85.f, 300.f);
+        g_psola.init(sr, 65.f, 520.f);
         g_hpf_in.reset();
         float lpf_hz = std::fmin(0.44f * sr, (sr > 24000.f) ? 9500.f : 7000.f);
         g_lpf_anti.lowpass(sr, lpf_hz, 0.7071f);
         g_eq_chest.reset();
         g_eq_pres.reset();
         g_eq_air.reset();
-        g_radio_hp.highpass(sr, 420.f, 0.9f);
-        g_radio_lp.lowpass(sr, 2850.f, 0.9f);
+        g_radio_hp.highpass(sr, 300.f, 0.9f);
+        g_radio_lp.lowpass(sr, 3400.f, 0.9f);
         std::memset(g_echo_buf, 0, sizeof(g_echo_buf));
         g_echo_w = 0;
         g_last_formant = 999.f;
@@ -256,7 +256,7 @@ static void process_pcm16_buffer(void *buffer, size_t byte_count, float real_sr)
         g_psola.process(g_work, g_work, n);
 
         // 3. EQ bank -> anti-hiss LPF -> parallel ring mod -> parallel radio -> echo -> soft limiter
-        int echo_delay = static_cast<int>(sr * 0.19f);
+        int echo_delay = static_cast<int>(sr * 0.22f);
         if (echo_delay < 512) echo_delay = 512;
         if (echo_delay >= ECHO_BUF_SIZE) echo_delay = ECHO_BUF_SIZE - 1;
 
