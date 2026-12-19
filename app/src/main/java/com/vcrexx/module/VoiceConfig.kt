@@ -70,6 +70,13 @@ enum class VoicePreset(
         1.6f, 0.2f, -0.3f,
         0.04f, 0.00f, 0.38f,
         1.02f, 1.00f, -55f
+    ),
+    SMALL_CREATURE(
+        "creature", "Small Creature",
+        1.75f, 5.50f, 120f,
+        -2.50f, 1.75f, -3.00f,
+        0.00f, 0.00f, 0.00f,
+        1.00f, 1.05f, -55f
     );
 
     companion object {
