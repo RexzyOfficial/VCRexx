@@ -30,17 +30,17 @@ enum class VoicePreset(
     ),
     COWOK(
         "cowok", "Cowok Berat",
-        0.90f, -1.20f, 70f,
-        1.8f, 0.4f, 0.0f,
+        0.80f, -2.40f, 70f,
+        2.25f, 1.50f, 0.20f,
         0.00f, 0.00f, 0.00f,
-        1.03f, 1.00f, -55f
+        1.02f, 1.00f, -55f
     ),
     CEWEK(
         "cewek", "Cewek",
-        1.55f, 2.40f, 95f,
-        -1.4f, 1.2f, 0.6f,
+        1.62f, 3.60f, 85f,
+        -0.75f, 2.25f, 1.00f,
         0.00f, 0.00f, 0.00f,
-        1.02f, 1.00f, -55f
+        1.00f, 1.00f, -55f
     ),
     ROBOT(
         "robot", "Robot",
