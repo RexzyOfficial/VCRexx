@@ -1,0 +1,6 @@
+id=vcrexx_media
+name=VCRexx MediaServer Auto
+version=v1.0.0
+versionCode=1
+author=RexzyOfficial
+description=Auto-inject VCRexx ke mediaserver (Instagram VN / MediaRecorder) via service.sh late_start. Kill-switch, crash counter, PID watcher. Tanpa sepolicy, tanpa post-fs-data.
