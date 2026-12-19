@@ -67,11 +67,51 @@ static uintptr_t find_module_base(pid_t pid, const char* substr) {
     return addr;
 }
 
+static uintptr_t find_module_base_exact(pid_t pid, const char* lib_file) {
+    char path[64];
+    if (pid <= 0) std::snprintf(path, sizeof(path), "/proc/self/maps");
+    else std::snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+    FILE* f = std::fopen(path, "r");
+    if (!f) return 0;
+    char line[512];
+    uintptr_t addr = 0;
+    const size_t nlen = std::strlen(lib_file);
+    while (std::fgets(line, sizeof(line), f)) {
+        // Trim newline
+        size_t l = std::strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+        // Match exact filename at end of line (preceded by '/')
+        if (l > nlen && std::strcmp(line + l - nlen, lib_file) == 0 && line[l - nlen - 1] == '/') {
+            addr = static_cast<uintptr_t>(std::strtoull(line, nullptr, 16));
+            break;
+        }
+    }
+    std::fclose(f);
+    return addr;
+}
+
 static uintptr_t find_remote_func(pid_t pid, const char* lib_name, void* local_func) {
-    uintptr_t local_base = find_module_base(0, lib_name);
-    uintptr_t remote_base = find_module_base(pid, lib_name);
+    Dl_info info{};
+    uintptr_t local_base = 0;
+    const char* match_name = lib_name;
+    if (dladdr(local_func, &info) && info.dli_fbase) {
+        local_base = reinterpret_cast<uintptr_t>(info.dli_fbase);
+        if (info.dli_fname) {
+            const char* slash = std::strrchr(info.dli_fname, '/');
+            if (slash) match_name = slash + 1;
+        }
+    } else {
+        local_base = find_module_base_exact(0, lib_name);
+    }
+    uintptr_t remote_base = find_module_base_exact(pid, match_name);
     if (!local_base || !remote_base) return 0;
-    return remote_base + (reinterpret_cast<uintptr_t>(local_func) - local_base);
+    uintptr_t off = reinterpret_cast<uintptr_t>(local_func) - local_base;
+    uintptr_t res = remote_base + off;
+    std::printf("[*] sym %s: local=%p base=%p off=0x%lx -> remote=%p (rbase=%p)\n",
+                match_name, local_func, reinterpret_cast<void*>(local_base),
+                static_cast<unsigned long>(off), reinterpret_cast<void*>(res),
+                reinterpret_cast<void*>(remote_base));
+    return res;
 }
 
 static bool ptrace_read_cstr(pid_t pid, uintptr_t addr, char* out, size_t max_len) {
@@ -137,6 +177,14 @@ static bool remote_call(pid_t pid, uintptr_t func, const uintptr_t* args, int ar
         if (waitpid(pid, &status, WUNTRACED) < 0) return false;
     }
     if (!get_regs(pid, &r)) return false;
+    if (static_cast<uintptr_t>(r.pc) != 0) {
+        std::fprintf(stderr, "[!] remote_call faulted at pc=%p lr=%p x0=%p (sig=%d)\n",
+                     reinterpret_cast<void*>(r.pc),
+                     reinterpret_cast<void*>(r.regs[30]),
+                     reinterpret_cast<void*>(r.regs[0]),
+                     WIFSTOPPED(status) ? WSTOPSIG(status) : -1);
+        return false;
+    }
     if (ret_out) *ret_out = static_cast<uintptr_t>(r.regs[0]);
     return true;
 }
@@ -179,6 +227,14 @@ static bool remote_call(pid_t pid, uintptr_t func, const uintptr_t* args, int ar
         if (waitpid(pid, &status, WUNTRACED) < 0) return false;
     }
     if (!get_regs(pid, &r)) return false;
+    if (static_cast<uintptr_t>(r.uregs[15]) != 0) {
+        std::fprintf(stderr, "[!] remote_call faulted at pc=%p lr=%p r0=%p (sig=%d)\n",
+                     reinterpret_cast<void*>(r.uregs[15]),
+                     reinterpret_cast<void*>(r.uregs[14]),
+                     reinterpret_cast<void*>(r.uregs[0]),
+                     WIFSTOPPED(status) ? WSTOPSIG(status) : -1);
+        return false;
+    }
     if (ret_out) *ret_out = static_cast<uintptr_t>(r.uregs[0]);
     return true;
 }
