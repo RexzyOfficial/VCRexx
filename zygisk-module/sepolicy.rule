@@ -1,0 +1,17 @@
+type vcrexx_shm
+typeattribute vcrexx_shm file_type
+typeattribute vcrexx_shm mlstrustedobject
+allow vcrexx_shm tmpfs filesystem associate
+allow vcrexx_shm device filesystem associate
+allow zygote vcrexx_shm dir { search getattr open read }
+allow zygote vcrexx_shm file { open read getattr map }
+allow appdomain vcrexx_shm dir { search getattr open read }
+allow appdomain vcrexx_shm file { open read getattr map }
+allow shell vcrexx_shm dir { search getattr open read }
+allow shell vcrexx_shm file { open read write getattr map }
+allow magisk vcrexx_shm dir *
+allow magisk vcrexx_shm file *
+allow su vcrexx_shm dir *
+allow su vcrexx_shm file *
+allow ksu vcrexx_shm dir *
+allow ksu vcrexx_shm file *

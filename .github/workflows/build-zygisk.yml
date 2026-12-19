@@ -1,0 +1,64 @@
+name: Build VCRexx Zygisk Global
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'zygisk-module/**'
+      - 'app/src/main/cpp/**'
+      - '.github/workflows/build-zygisk.yml'
+  workflow_dispatch:
+
+jobs:
+  build-zygisk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r26d
+
+      - name: Download pinned zygisk.hpp & ShadowHook v2.0.1
+        run: |
+          mkdir -p zygisk-module/native/third_party
+          curl -fsSL "https://raw.githubusercontent.com/topjohnwu/zygisk-module-sample/7bb941ac8edfcffd1d23761e401c45ca95409dc1/module/jni/zygisk.hpp" \
+            -o zygisk-module/native/third_party/zygisk.hpp
+          curl -fsSL "https://github.com/bytedance/android-inline-hook/archive/refs/tags/v2.0.1.tar.gz" \
+            -o /tmp/shadowhook.tar.gz
+          tar -xzf /tmp/shadowhook.tar.gz -C zygisk-module/native/third_party
+          mv zygisk-module/native/third_party/android-inline-hook-2.0.1 \
+             zygisk-module/native/third_party/shadowhook-v2.0.1
+
+      - name: Build armeabi-v7a & arm64-v8a
+        run: |
+          NDK="${{ steps.ndk.outputs.ndk-path }}"
+          mkdir -p zygisk-module/zygisk
+          for ABI in armeabi-v7a arm64-v8a; do
+            cmake -S zygisk-module/native -B "build-zygisk-$ABI" \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$ABI" \
+              -DANDROID_PLATFORM=android-26 \
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build "build-zygisk-$ABI" -j$(nproc)
+            cp "build-zygisk-$ABI/libvcrexx_zygisk.so" "zygisk-module/zygisk/$ABI.so"
+            "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "zygisk-module/zygisk/$ABI.so"
+          done
+
+      - name: Package Magisk/Kitsune Zygisk ZIP
+        run: |
+          mkdir -p dist
+          cd zygisk-module
+          chmod 755 post-fs-data.sh service.sh customize.sh uninstall.sh META-INF/com/google/android/update-binary
+          zip -r ../dist/VCRexx-Zygisk-Global.zip \
+            module.prop sepolicy.rule post-fs-data.sh service.sh customize.sh uninstall.sh \
+            META-INF zygisk
+
+      - name: Upload Zygisk ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VCRexx-Zygisk-Global
+          path: dist/VCRexx-Zygisk-Global.zip
