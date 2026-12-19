@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <android/dlext.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
@@ -382,10 +383,12 @@ int main(int argc, char** argv) {
     uintptr_t so_base = find_module_base(pid, "libvcrexx_media.so");
     if (!so_base) {
         uintptr_t remote_mmap = find_remote_func(pid, "libc.so", reinterpret_cast<void*>(mmap));
+        uintptr_t remote_open = find_remote_func(pid, "libc.so", reinterpret_cast<void*>(open));
+        uintptr_t remote_close = find_remote_func(pid, "libc.so", reinterpret_cast<void*>(close));
         uintptr_t remote_dlopen = find_remote_func(pid, "libdl.so", reinterpret_cast<void*>(dlopen));
-        if (!remote_mmap || !remote_dlopen) {
-            std::fprintf(stderr, "[!] Failed to resolve remote mmap/dlopen (mmap=%p dlopen=%p)\n",
-                         reinterpret_cast<void*>(remote_mmap), reinterpret_cast<void*>(remote_dlopen));
+        uintptr_t remote_dlopen_ext = find_remote_func(pid, "libdl.so", reinterpret_cast<void*>(android_dlopen_ext));
+        if (!remote_mmap || !remote_open || !remote_close || !remote_dlopen) {
+            std::fprintf(stderr, "[!] Failed to resolve remote libc/libdl funcs\n");
             return 1;
         }
         if (ptrace(PTRACE_ATTACH, pid, nullptr, nullptr) != 0) {
@@ -419,25 +422,50 @@ int main(int argc, char** argv) {
         }
 
         uintptr_t remote_dlerror = find_remote_func(pid, "libdl.so", reinterpret_cast<void*>(dlerror));
-        uintptr_t remote_loader_dlopen = 0;
-        void* local_loader_dlopen = dlsym(RTLD_DEFAULT, "__loader_dlopen");
-        if (local_loader_dlopen) {
-            remote_loader_dlopen = find_remote_func(pid, "libdl.so", local_loader_dlopen);
+        uintptr_t remote_loader_ext = 0;
+        void* local_loader_ext = dlsym(RTLD_DEFAULT, "__loader_android_dlopen_ext");
+        if (local_loader_ext) {
+            remote_loader_ext = find_remote_func(pid, "linker", local_loader_ext);
         }
         uintptr_t caller_addr = find_module_base(pid, "libaudioclient.so");
         if (!caller_addr) caller_addr = find_module_base(pid, "mediaserver");
 
+        const char* soname = std::strrchr(so_path, '/');
+        soname = soname ? (soname + 1) : so_path;
+        uintptr_t remote_soname = remote_buf + 0x200;
+        uintptr_t remote_ext = remote_buf + 0x400;
+        ptrace_write(pid, remote_soname, soname, std::strlen(soname) + 1);
+
+        // Step 1: open(so_path, O_RDONLY, 0) inside mediaserver
+        uintptr_t open_args[3] = {remote_buf, O_RDONLY, 0};
+        uintptr_t remote_fd_u = static_cast<uintptr_t>(-1);
+        bool open_ok = remote_call(pid, remote_open, open_args, 3, &remote_fd_u);
+        int remote_fd = static_cast<int>(static_cast<intptr_t>(remote_fd_u));
+        std::printf("[*] remote open('%s') ok=%d fd=%d\n", so_path, open_ok ? 1 : 0, remote_fd);
+
         uintptr_t handle = 0;
         bool ok = false;
-        if (remote_loader_dlopen && caller_addr) {
-            uintptr_t ldl_args[3] = {remote_buf, RTLD_NOW | RTLD_GLOBAL, caller_addr};
-            ok = remote_call(pid, remote_loader_dlopen, ldl_args, 3, &handle);
-            std::printf("[*] __loader_dlopen ok=%d handle=%p\n", ok ? 1 : 0, reinterpret_cast<void*>(handle));
+        if (open_ok && remote_fd >= 0) {
+            android_dlextinfo ext{};
+            ext.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
+            ext.library_fd = remote_fd;
+            ptrace_write(pid, remote_ext, &ext, sizeof(ext));
+
+            if (remote_loader_ext && caller_addr) {
+                uintptr_t args4[4] = {remote_soname, RTLD_NOW | RTLD_GLOBAL, remote_ext, caller_addr};
+                ok = remote_call(pid, remote_loader_ext, args4, 4, &handle);
+                std::printf("[*] __loader_android_dlopen_ext ok=%d handle=%p\n", ok ? 1 : 0, reinterpret_cast<void*>(handle));
+            }
+            if (!handle && remote_dlopen_ext) {
+                uintptr_t args3[3] = {remote_soname, RTLD_NOW | RTLD_GLOBAL, remote_ext};
+                ok = remote_call(pid, remote_dlopen_ext, args3, 3, &handle);
+                std::printf("[*] android_dlopen_ext ok=%d handle=%p\n", ok ? 1 : 0, reinterpret_cast<void*>(handle));
+            }
+            // Close fd in remote process
+            uintptr_t close_args[1] = {static_cast<uintptr_t>(remote_fd)};
+            remote_call(pid, remote_close, close_args, 1, nullptr);
         }
-        if (!handle) {
-            uintptr_t dl_args[2] = {remote_buf, RTLD_NOW | RTLD_GLOBAL};
-            ok = remote_call(pid, remote_dlopen, dl_args, 2, &handle);
-        }
+
         char err_buf[256] = {0};
         if (!handle && remote_dlerror) {
             uintptr_t err_ptr = 0;
@@ -448,8 +476,13 @@ int main(int argc, char** argv) {
         set_regs(pid, &saved);
         ptrace(PTRACE_DETACH, pid, nullptr, nullptr);
 
+        if (!open_ok || remote_fd < 0) {
+            std::fprintf(stderr, "[!] Remote open failed (ok=%d fd=%d) - check SELinux/permissions\n",
+                         open_ok ? 1 : 0, remote_fd);
+            return 1;
+        }
         if (!ok || !handle) {
-            std::fprintf(stderr, "[!] Remote dlopen failed (ok=%d handle=%p err='%s')\n",
+            std::fprintf(stderr, "[!] Remote dlopen_ext failed (ok=%d handle=%p err='%s')\n",
                          ok ? 1 : 0, reinterpret_cast<void*>(handle), err_buf[0] ? err_buf : "none");
             return 1;
         }
