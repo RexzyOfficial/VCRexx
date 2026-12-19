@@ -113,12 +113,12 @@ enum class VoicePreset(
         0.00f, 0.00f, 0.05f,
         1.00f, 1.35f, -50f
     ),
-    MINION_SMOOTH(
-        "minion_smooth", "Minion Smooth",
-        1.26f, 0.90f, 95f,
-        -2.00f, 2.50f, 1.50f,
-        0.00f, 0.00f, 0.03f,
-        1.00f, 1.18f, -52f
+    BAVIUX_MINION(
+        "baviux_minion", "Minion Baviux",
+        1.60f, 8.14f, 80f,
+        0.00f, 0.00f, 0.00f,
+        0.00f, 0.00f, 0.00f,
+        1.00f, 1.00f, -55f
     );
 
     companion object {
@@ -200,7 +200,7 @@ data class VoiceConfig(
             enabled = prefs.getBoolean(KEY_ENABLED, false),
             preset = prefs.getString(KEY_PRESET, VoicePreset.NORMAL.id) ?: VoicePreset.NORMAL.id,
             pitch = prefs.getFloat(KEY_PITCH, 1.00f).coerceIn(0.60f, 2.20f),
-            formantSt = prefs.getFloat(KEY_FORMANT_ST, 0.00f).coerceIn(-6.0f, 6.0f),
+            formantSt = prefs.getFloat(KEY_FORMANT_ST, 0.00f).coerceIn(-12.0f, 12.0f),
             hpfHz = prefs.getFloat(KEY_HPF_HZ, 75f).coerceIn(70f, 180f),
             chestDb = prefs.getFloat(KEY_CHEST_DB, 0.0f).coerceIn(-6.0f, 6.0f),
             presDb = prefs.getFloat(KEY_PRES_DB, 0.0f).coerceIn(-6.0f, 6.0f),
