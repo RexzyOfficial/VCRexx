@@ -112,6 +112,13 @@ enum class VoicePreset(
         2.00f, -2.00f, -1.00f,
         0.00f, 0.00f, 0.05f,
         1.00f, 1.35f, -50f
+    ),
+    MINION_SMOOTH(
+        "minion_smooth", "Minion Smooth",
+        1.26f, 0.90f, 95f,
+        -2.00f, 2.50f, 1.50f,
+        0.00f, 0.00f, 0.03f,
+        1.00f, 1.18f, -52f
     );
 
     companion object {
