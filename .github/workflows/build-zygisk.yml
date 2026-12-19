@@ -33,6 +33,21 @@ jobs:
           mv zygisk-module/native/third_party/android-inline-hook-2.0.1 \
              zygisk-module/native/third_party/shadowhook-v2.0.1
 
+          # VCRexx v2.0.2: skip ShadowHook linker monitor (errno 12 INIT_LINKER).
+          # Its soinfo scan needs libshadowhook_nothing.so, which we do not ship
+          # when embedding statically. libaudioclient.so is already loaded in the
+          # app process, so direct inline hooks do not need the dlopen monitor.
+          python3 - <<'PYEOF'
+          import re,sys
+          p="zygisk-module/native/third_party/shadowhook-v2.0.1/shadowhook/src/main/cpp/sh_linker.c"
+          s=open(p).read()
+          key="int sh_linker_init(void) {\n"
+          assert key in s, "sh_linker_init not found"
+          s=s.replace(key,key+"  return 0;  // VCRexx patch: skip linker monitor\n",1)
+          open(p,"w").write(s)
+          PYEOF
+          grep -n "VCRexx patch" zygisk-module/native/third_party/shadowhook-v2.0.1/shadowhook/src/main/cpp/sh_linker.c
+
       - name: Build armeabi-v7a & arm64-v8a
         run: |
           NDK="${{ steps.ndk.outputs.ndk-path }}"

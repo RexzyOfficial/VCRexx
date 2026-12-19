@@ -1,6 +1,6 @@
 id=vcrexx_global
 name=VCRexx Global Voice Changer
-version=v2.0.1-safe
+version=v2.0.2
 versionCode=3
 author=RexzyOfficial
 description=Safe Zygisk Global voice changer (32-bit & 64-bit). Zero sepolicy rules, companion memfd sync, lazy DSP, standby kill-switch.

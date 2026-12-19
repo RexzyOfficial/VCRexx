@@ -730,7 +730,8 @@ static void install_hooks() {
     if (__atomic_exchange_n(&g_hooks_installed, 1, __ATOMIC_ACQ_REL) != 0) return;
     int sh_rc = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
     if (sh_rc != 0) {
-        LOGW("shadowhook_init failed rc=%d err=%d", sh_rc, shadowhook_get_init_errno());
+        LOGW("shadowhook_init failed rc=%d err=%d msg=%s", sh_rc, shadowhook_get_init_errno(),
+             shadowhook_to_errmsg(shadowhook_get_init_errno()));
         return;
     }
 
@@ -755,16 +756,21 @@ static void install_hooks() {
         shadowhook_dlclose(h);
     }
 
+    LOGI("shadowhook init ok, fn_get_sr=%p", reinterpret_cast<void*>(fn_get_sr));
     int count = 0;
-    if (shadowhook_hook_sym_name("libaudioclient.so", sym_read,
-                                 reinterpret_cast<void*>(proxy_read),
-                                 reinterpret_cast<void**>(&orig_read))) count++;
-    if (shadowhook_hook_sym_name("libaudioclient.so", sym_obt_ts,
-                                 reinterpret_cast<void*>(proxy_obtain_ts),
-                                 reinterpret_cast<void**>(&orig_obtain_ts))) count++;
-    if (shadowhook_hook_sym_name("libaudioclient.so", sym_obt_ms,
-                                 reinterpret_cast<void*>(proxy_obtain_ms),
-                                 reinterpret_cast<void**>(&orig_obtain_ms))) count++;
+    void* st;
+    st = shadowhook_hook_sym_name("libaudioclient.so", sym_read,
+                                  reinterpret_cast<void*>(proxy_read),
+                                  reinterpret_cast<void**>(&orig_read));
+    if (st) count++; else LOGW("hook read failed: %s", shadowhook_to_errmsg(shadowhook_get_errno()));
+    st = shadowhook_hook_sym_name("libaudioclient.so", sym_obt_ts,
+                                  reinterpret_cast<void*>(proxy_obtain_ts),
+                                  reinterpret_cast<void**>(&orig_obtain_ts));
+    if (st) count++; else LOGW("hook obtainBuffer(ts) failed: %s", shadowhook_to_errmsg(shadowhook_get_errno()));
+    st = shadowhook_hook_sym_name("libaudioclient.so", sym_obt_ms,
+                                  reinterpret_cast<void*>(proxy_obtain_ms),
+                                  reinterpret_cast<void**>(&orig_obtain_ms));
+    if (st) count++; else LOGW("hook obtainBuffer(ms) failed: %s", shadowhook_to_errmsg(shadowhook_get_errno()));
     LOGI("v2 safe hooks installed: %d", count);
 }
 
