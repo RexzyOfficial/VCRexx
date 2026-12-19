@@ -16,6 +16,7 @@
 
 #include "vcx_dsp.h"
 #include "vcx_micmask_dsp.h"
+#include "vcx_formant_env.h"
 
 #define TAG "VCRexxNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -107,6 +108,7 @@ static float g_last_flat_hz = -1.f;
 static vcx::VoiceGate g_voice_gate;
 static vcx::PsolaShifter g_psola;
 static mm::SolaPitchShifter g_sola;
+static mm::FormantEnvShifter g_formant;
 static mm::SoftCompressor g_comp;
 static mm::EnvelopeLimiter g_limiter;
 static vcx::Biquad g_hpf_in;
@@ -154,6 +156,7 @@ static void init_or_update_dsp(
         g_voice_gate.init(sr, gc);
         g_psola.init(sr, 65.f, 520.f);
         g_sola.init(sr);
+        g_formant.init(sr, 20, 0.6);
         g_comp.init(sr, -18.0f, 2.5f);
         g_limiter.init(sr);
         g_hpf_in.reset();
@@ -174,7 +177,7 @@ static void init_or_update_dsp(
         g_last_gate = gate_min;
         g_last_pitch = -1.f;
         g_last_flat_hz = -1.f;
-        LOGI("Initialized Hybrid DSP (MicMask SOLA + Robot PSOLA) for sr=%.0f Hz (psola_lat=%d)", sr, g_psola.latencySamples());
+        LOGI("Initialized Hybrid DSP (SOLA + FormantEnv 20-iter + Robot PSOLA) for sr=%.0f Hz (fmt_lat=%.1f ms)", sr, g_formant.latencyMs());
     } else if (std::fabs(gate_min - g_last_gate) > 0.0001f) {
         g_last_gate = gate_min;
         vcx::VoiceGate::Config gc;
@@ -201,8 +204,15 @@ static void init_or_update_dsp(
         float rf = std::pow(2.0f, formant_st / 12.0f);
         g_psola.setParams(pitch, rf, flatten ? 1.0f : 0.0f, flat_hz);
         g_sola.setRatio(pitch);
+        if (flatten) {
+            g_formant.setSemitones(0.0f);
+        } else {
+            float pitch_st = 12.0f * std::log2(std::max(0.25f, pitch));
+            g_formant.setSemitones(formant_st - pitch_st);
+        }
         if (flatten_changed && !flatten) {
             g_sola.reset();
+            g_formant.reset();
         }
     }
 
@@ -269,6 +279,7 @@ static void process_pcm16_buffer(void *buffer, size_t byte_count, float real_sr)
             g_psola.process(g_work, g_work, n);
         } else {
             g_sola.process(g_work, g_work, n);
+            g_formant.process(g_work, n);
         }
 
         // 3. EQ bank -> anti-hiss LPF -> parallel ring mod -> parallel radio -> echo -> soft limiter
@@ -539,7 +550,7 @@ extern "C" [[gnu::visibility("default")]] [[gnu::used]]
 NativeOnModuleLoaded native_init(const NativeAPIEntries *entries) {
     if (!entries || !entries->hook_func) return nullptr;
     g_hook_func = entries->hook_func;
-    LOGI("native_init called (version=%u, Hybrid MicMask SOLA + PSOLA engine)", entries->version);
+    LOGI("native_init called (version=%u, Hybrid MicMask SOLA + FormantEnv 20-iter + PSOLA engine)", entries->version);
     try_hook_audioclient(nullptr);
     return on_library_loaded;
 }
