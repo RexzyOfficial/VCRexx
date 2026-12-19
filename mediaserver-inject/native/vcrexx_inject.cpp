@@ -383,7 +383,7 @@ int main(int argc, char** argv) {
     uintptr_t so_base = find_module_base(pid, "libvcrexx_media.so");
     if (!so_base) {
         uintptr_t remote_mmap = find_remote_func(pid, "libc.so", reinterpret_cast<void*>(mmap));
-        uintptr_t remote_open = find_remote_func(pid, "libc.so", reinterpret_cast<void*>(open));
+        uintptr_t remote_open = find_remote_func(pid, "libc.so", dlsym(RTLD_DEFAULT, "open"));
         uintptr_t remote_close = find_remote_func(pid, "libc.so", reinterpret_cast<void*>(close));
         uintptr_t remote_dlopen = find_remote_func(pid, "libdl.so", reinterpret_cast<void*>(dlopen));
         uintptr_t remote_dlopen_ext = find_remote_func(pid, "libdl.so", reinterpret_cast<void*>(android_dlopen_ext));
