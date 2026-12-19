@@ -54,7 +54,7 @@ jobs:
           cd zygisk-module
           chmod 755 post-fs-data.sh service.sh customize.sh uninstall.sh META-INF/com/google/android/update-binary
           zip -r ../dist/VCRexx-Zygisk-Global.zip \
-            module.prop sepolicy.rule post-fs-data.sh service.sh customize.sh uninstall.sh \
+            module.prop post-fs-data.sh service.sh customize.sh uninstall.sh \
             META-INF zygisk
 
       - name: Upload Zygisk ZIP artifact

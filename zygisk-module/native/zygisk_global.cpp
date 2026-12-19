@@ -1,26 +1,32 @@
 // =============================================================================
-// zygisk_global.cpp — VCRexx Global Voice Changer (Zygisk, 32-bit + 64-bit)
-//   Injects into normal user apps (uid >= 10000), strictly skipping system_server
-//   and critical Android processes for bootloop safety.
-//   Reads live config from /dev/vcrexx/cfg (synced from VCRexx app by service.sh).
-//   Reuses exact VCRexx hybrid DSP headers: vcx_dsp.h, vcx_micmask_dsp.h, vcx_formant_env.h.
+// zygisk_global.cpp — VCRexx Global Voice Changer v2 (Safe Zygisk, 32+64-bit)
+//   Bootloop-safe design for Samsung One UI 6.1 / Android 14:
+//   - ZERO custom sepolicy.rule, ZERO /dev/vcrexx, ZERO chcon.
+//   - Zygisk Companion reads /data/adb/vcrexx/{enabled,allow.txt,deny.txt,cfg}
+//     and shares live config via a read-only memfd (seqlock) over SCM_RIGHTS.
+//   - Strict UID filter: ONLY 10000 <= (uid % 100000) <= 19999
+//     (automatically skips system, root, audioserver, isolated/WebView 90000+).
+//   - Strict prefix skip: com.samsung.*, com.sec.*, com.android.*, GMS, etc.
+//   - Safe kill-switch: hooks 0 apps unless /data/adb/vcrexx/enabled exists.
+//   - ZERO static C++ constructors/destructors; DSP heap-allocated lazily on
+//     first AudioRecord callback.
 // =============================================================================
 #include <sys/types.h>
 #include "zygisk.hpp"
 #include "shadowhook.h"
 
 #include <android/log.h>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <elf.h>
 #include <fcntl.h>
-#include <mutex>
+#include <pthread.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "vcx_dsp.h"
@@ -29,44 +35,49 @@
 
 #define TAG "VCRexxGlobal"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
 
 namespace {
 
-constexpr const char* CFG_PATH  = "/dev/vcrexx/cfg";
-constexpr const char* DENY_PATH = "/dev/vcrexx/deny.txt";
+constexpr const char* kEnabledPath = "/data/adb/vcrexx/enabled";
+constexpr const char* kCfgPath     = "/data/adb/vcrexx/cfg";
+constexpr const char* kDenyPath    = "/data/adb/vcrexx/deny.txt";
+constexpr const char* kAllowPath   = "/data/adb/vcrexx/allow.txt";
 
-// Hard anti-bootloop denylist (mirrors MicMask ZygDeny)
+// Hard anti-bootloop denylist (checked in app process BEFORE companion IPC)
 const char* const kDenyExact[] = {
     "android",
     "com.vcrexx.module",
-    "com.android.systemui",
-    "com.android.settings",
-    "com.android.phone",
-    "com.android.server.telecom",
-    "com.android.permissioncontroller",
-    "com.google.android.permissioncontroller",
-    "com.android.networkstack",
-    "com.android.bluetooth",
-    "com.android.nfc",
-    "com.android.se",
     "com.google.android.gsf",
-    "com.android.vending",
-    "com.android.launcher", "com.android.launcher2", "com.android.launcher3",
-    "com.google.android.apps.nexuslauncher", "com.miui.home", "com.mi.android.globallauncher",
-    "com.oppo.launcher", "com.coloros.launcher", "net.oneplus.launcher", "com.bbk.launcher2",
-    "com.huawei.android.launcher", "com.hihonor.android.launcher", "com.sec.android.app.launcher",
-    "com.transsion.hilauncher", "com.zui.launcher", "com.meizu.flyme.launcher",
+    "com.google.android.apps.nexuslauncher",
+    "com.miui.home",
+    "com.mi.android.globallauncher",
+    "com.oppo.launcher",
+    "com.coloros.launcher",
+    "net.oneplus.launcher",
+    "com.bbk.launcher2",
+    "com.huawei.android.launcher",
+    "com.hihonor.android.launcher",
+    "com.transsion.hilauncher",
+    "com.zui.launcher",
+    "com.meizu.flyme.launcher",
 };
 
 const char* const kDenyPrefix[] = {
+    "com.samsung.",
+    "com.sec.",
+    "com.android.",
     "com.google.android.gms",
+    "com.google.android.inputmethod",
+    "com.google.android.webview",
     "com.google.process.",
-    "com.android.providers.",
     "android.process.",
 };
 
-bool is_critical_process(const char* pkg) {
+static bool is_critical_process(const char* pkg) {
     if (!pkg || pkg[0] == '\0') return true;
     for (const char* d : kDenyExact) {
         if (std::strcmp(pkg, d) == 0) return true;
@@ -77,10 +88,147 @@ bool is_critical_process(const char* pkg) {
     return false;
 }
 
-bool is_user_denied(const char* pkg) {
-    int fd = open(DENY_PATH, O_RDONLY | O_CLOEXEC);
+// POD config shared between Companion and App via memfd seqlock
+struct LiveCfg {
+    int32_t enabled;
+    float pitch;
+    float formant_st;
+    float hpf_hz;
+    float chest_db;
+    float pres_db;
+    float air_db;
+    float robot;
+    float radio;
+    float echo;
+    float gain;
+    float makeup;
+    float gate;
+    int32_t flatten;
+    float flat_hz;
+};
+
+struct SharedCfg {
+    uint32_t seq;
+    uint32_t pad;
+    LiveCfg cfg;
+};
+
+struct CompanionReply {
+    uint8_t allow;
+    uint8_t has_fd;
+    uint16_t pad;
+    LiveCfg cfg;
+};
+
+static LiveCfg default_cfg() {
+    LiveCfg c{};
+    c.enabled = 0;
+    c.pitch = 1.0f;
+    c.formant_st = 0.0f;
+    c.hpf_hz = 75.0f;
+    c.chest_db = 0.0f;
+    c.pres_db = 0.0f;
+    c.air_db = 0.0f;
+    c.robot = 0.0f;
+    c.radio = 0.0f;
+    c.echo = 0.0f;
+    c.gain = 1.0f;
+    c.makeup = 1.0f;
+    c.gate = 0.00177828f;
+    c.flatten = 0;
+    c.flat_hz = 115.0f;
+    return c;
+}
+
+// Simple POSIX IO helpers (reliable for short IPC messages)
+static bool write_all(int fd, const void* buf, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(buf);
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0) return false;
+        p += w;
+        n -= static_cast<size_t>(w);
+    }
+    return true;
+}
+
+static bool read_all(int fd, void* buf, size_t n) {
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    while (n > 0) {
+        ssize_t r = read(fd, p, n);
+        if (r <= 0) return false;
+        p += r;
+        n -= static_cast<size_t>(r);
+    }
+    return true;
+}
+
+static bool send_reply_with_fd(int sock, const CompanionReply& rep, int fd_to_send) {
+    struct iovec iov{};
+    iov.iov_base = const_cast<CompanionReply*>(&rep);
+    iov.iov_len = sizeof(rep);
+
+    struct msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+
+    char cmsg_buf[CMSG_SPACE(sizeof(int))];
+    std::memset(cmsg_buf, 0, sizeof(cmsg_buf));
+    if (fd_to_send >= 0 && rep.has_fd) {
+        msg.msg_control = cmsg_buf;
+        msg.msg_controllen = sizeof(cmsg_buf);
+        struct cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        std::memcpy(CMSG_DATA(cm), &fd_to_send, sizeof(int));
+    }
+    ssize_t s = sendmsg(sock, &msg, MSG_NOSIGNAL);
+    return s == static_cast<ssize_t>(sizeof(rep));
+}
+
+static bool recv_reply_with_fd(int sock, CompanionReply* out_rep, int* out_fd) {
+    *out_fd = -1;
+    struct iovec iov{};
+    iov.iov_base = out_rep;
+    iov.iov_len = sizeof(*out_rep);
+
+    char cmsg_buf[CMSG_SPACE(sizeof(int))];
+    std::memset(cmsg_buf, 0, sizeof(cmsg_buf));
+
+    struct msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf;
+    msg.msg_controllen = sizeof(cmsg_buf);
+
+    ssize_t r = recvmsg(sock, &msg, 0);
+    if (r != static_cast<ssize_t>(sizeof(*out_rep))) return false;
+
+    struct cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+    if (cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+        cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+        int fd = -1;
+        std::memcpy(&fd, CMSG_DATA(cm), sizeof(int));
+        *out_fd = fd;
+    }
+    return true;
+}
+
+// =============================================================================
+// Companion side (runs in root companion daemon; NO static C++ ctors/dtors)
+// =============================================================================
+static pthread_mutex_t g_comp_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_comp_memfd = -1;
+static SharedCfg* g_comp_shm = nullptr;
+static bool g_comp_watcher_started = false;
+static time_t g_comp_last_mtime = 0;
+
+static bool read_list_file(const char* path, const char* pkg, bool* out_nonempty) {
+    if (out_nonempty) *out_nonempty = false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    char buf[4096];
+    char buf[8192];
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
     if (n <= 0) return false;
@@ -88,68 +236,40 @@ bool is_user_denied(const char* pkg) {
 
     const size_t bl = std::strlen(pkg);
     const char* p = buf;
+    bool found = false;
+    bool has_entry = false;
     while (*p) {
         while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (*p == '\0') break;
         if (*p == '#') {
             while (*p && *p != '\n') ++p;
             continue;
         }
+        has_entry = true;
         const char* s = p;
         while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
         size_t len = static_cast<size_t>(p - s);
-        if (len == bl && std::memcmp(s, pkg, bl) == 0) return true;
+        if (len == bl && std::memcmp(s, pkg, bl) == 0) found = true;
     }
-    return false;
+    if (out_nonempty) *out_nonempty = has_entry;
+    return found;
 }
 
-struct LiveCfg {
-    bool enabled = false;
-    float pitch = 1.0f;
-    float formant_st = 0.0f;
-    float hpf_hz = 75.0f;
-    float chest_db = 0.0f;
-    float pres_db = 0.0f;
-    float air_db = 0.0f;
-    float robot = 0.0f;
-    float radio = 0.0f;
-    float echo = 0.0f;
-    float gain = 1.0f;
-    float makeup = 1.0f;
-    float gate = 0.00177828f;
-    bool flatten = false;
-    float flat_hz = 115.0f;
-};
-
-static LiveCfg g_cfg;
-static std::atomic<int64_t> g_last_cfg_check_ms{0};
-static time_t g_last_mtime = 0;
-
-static int64_t now_ms() {
-    struct timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
-}
-
-static void maybe_reload_cfg() {
-    int64_t t = now_ms();
-    int64_t prev = g_last_cfg_check_ms.load(std::memory_order_relaxed);
-    if (t - prev < 150) return;
-    g_last_cfg_check_ms.store(t, std::memory_order_relaxed);
-
+static bool parse_cfg_file(LiveCfg* out) {
     struct stat st{};
-    if (stat(CFG_PATH, &st) != 0) return;
-    if (st.st_mtime == g_last_mtime && g_last_mtime != 0) return;
+    if (stat(kCfgPath, &st) != 0) return false;
+    if (st.st_mtime == g_comp_last_mtime && g_comp_last_mtime != 0) return false;
 
-    int fd = open(CFG_PATH, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
+    int fd = open(kCfgPath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
     char line[256];
     ssize_t n = read(fd, line, sizeof(line) - 1);
     close(fd);
-    if (n <= 0) return;
+    if (n <= 0) return false;
     line[n] = '\0';
 
     int en = 0, fl = 0;
-    LiveCfg tmp;
+    LiveCfg tmp = default_cfg();
     int got = std::sscanf(line, "%d %f %f %f %f %f %f %f %f %f %f %f %f %d %f",
                           &en, &tmp.pitch, &tmp.formant_st, &tmp.hpf_hz,
                           &tmp.chest_db, &tmp.pres_db, &tmp.air_db,
@@ -157,13 +277,119 @@ static void maybe_reload_cfg() {
                           &tmp.gain, &tmp.makeup, &tmp.gate,
                           &fl, &tmp.flat_hz);
     if (got >= 15) {
-        tmp.enabled = (en != 0);
-        tmp.flatten = (fl != 0);
-        g_cfg = tmp;
-        g_last_mtime = st.st_mtime;
+        tmp.enabled = (en != 0) ? 1 : 0;
+        tmp.flatten = (fl != 0) ? 1 : 0;
+        *out = tmp;
+        g_comp_last_mtime = st.st_mtime;
+        return true;
+    }
+    return false;
+}
+
+static void comp_update_shm(bool force) {
+    if (!g_comp_shm) return;
+    LiveCfg tmp = g_comp_shm->cfg;
+    if (force) g_comp_last_mtime = 0;
+    if (!parse_cfg_file(&tmp) && !force) return;
+
+    uint32_t s = __atomic_load_n(&g_comp_shm->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_comp_shm->seq, s + 1, __ATOMIC_RELEASE);
+    g_comp_shm->cfg = tmp;
+    __atomic_store_n(&g_comp_shm->seq, s + 2, __ATOMIC_RELEASE);
+}
+
+static void* comp_watcher_thread(void*) {
+    while (true) {
+        sleep(1);
+        pthread_mutex_lock(&g_comp_mutex);
+        comp_update_shm(false);
+        pthread_mutex_unlock(&g_comp_mutex);
+    }
+    return nullptr;
+}
+
+static void comp_ensure_init() {
+    if (g_comp_memfd < 0) {
+#ifdef SYS_memfd_create
+        int fd = static_cast<int>(syscall(SYS_memfd_create, "vcx_cfg", MFD_CLOEXEC));
+        if (fd >= 0) {
+            if (ftruncate(fd, static_cast<off_t>(sizeof(SharedCfg))) == 0) {
+                void* p = mmap(nullptr, sizeof(SharedCfg), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (p != MAP_FAILED) {
+                    g_comp_memfd = fd;
+                    g_comp_shm = static_cast<SharedCfg*>(p);
+                    g_comp_shm->seq = 0;
+                    g_comp_shm->cfg = default_cfg();
+                    comp_update_shm(true);
+                } else {
+                    close(fd);
+                }
+            } else {
+                close(fd);
+            }
+        }
+#endif
+    }
+    if (g_comp_shm && !g_comp_watcher_started) {
+        g_comp_watcher_started = true;
+        pthread_t th;
+        if (pthread_create(&th, nullptr, comp_watcher_thread, nullptr) == 0) {
+            pthread_detach(th);
+        }
     }
 }
 
+static void companion_handler(int sock) {
+    uint32_t len = 0;
+    if (!read_all(sock, &len, sizeof(len)) || len == 0 || len >= 256) {
+        close(sock);
+        return;
+    }
+    char pkg[256];
+    if (!read_all(sock, pkg, len)) {
+        close(sock);
+        return;
+    }
+    pkg[len] = '\0';
+
+    CompanionReply rep{};
+    rep.allow = 0;
+    rep.has_fd = 0;
+    rep.cfg = default_cfg();
+
+    int fd_to_send = -1;
+    // Kill-switch: module does NOTHING unless /data/adb/vcrexx/enabled exists
+    if (access(kEnabledPath, F_OK) == 0) {
+        bool denied = read_list_file(kDenyPath, pkg, nullptr);
+        bool allow_nonempty = false;
+        bool in_allow = read_list_file(kAllowPath, pkg, &allow_nonempty);
+        if (!denied && (!allow_nonempty || in_allow)) {
+            pthread_mutex_lock(&g_comp_mutex);
+            comp_ensure_init();
+            comp_update_shm(false);
+            rep.allow = 1;
+            if (g_comp_shm) {
+                rep.cfg = g_comp_shm->cfg;
+                if (g_comp_memfd >= 0) {
+                    rep.has_fd = 1;
+                    fd_to_send = g_comp_memfd;
+                }
+            } else {
+                LiveCfg tmp = default_cfg();
+                parse_cfg_file(&tmp);
+                rep.cfg = tmp;
+            }
+            pthread_mutex_unlock(&g_comp_mutex);
+        }
+    }
+
+    send_reply_with_fd(sock, rep, fd_to_send);
+    close(sock);
+}
+
+// =============================================================================
+// App side (ZERO static C++ ctors/dtors; lazy heap allocation for DSP)
+// =============================================================================
 struct AudioRecordBuffer {
     size_t frameCount;
     size_t size;
@@ -198,200 +424,249 @@ struct PeakingEq {
     }
 };
 
-static std::mutex g_dsp_mutex;
-static float g_cur_sr = 0.f;
-static float g_last_formant = 999.f, g_last_hpf = -1.f;
-static float g_last_chest = 999.f, g_last_pres = 999.f, g_last_air = 999.f;
-static float g_last_gate = -1.f, g_last_pitch = -1.f, g_last_flat_hz = -1.f;
-static bool g_last_flatten = false;
+struct DspEngine {
+    static constexpr int ECHO_BUF_SIZE = 32768;
+    static constexpr int ECHO_BUF_MASK = ECHO_BUF_SIZE - 1;
+    static constexpr int MAX_BLOCK = 2048;
 
-static vcx::VoiceGate g_voice_gate;
-static mm::SolaPitchShifter g_sola;
-static mm::FormantEnvShifter g_formant;
-static mm::ZeroPhaseRobot g_robot_fx;
-static mm::MegaphoneFx g_megaphone_fx;
-static mm::TelephoneFx g_telephone_fx;
-static mm::CaveReverbFx g_cave_fx;
-static mm::SoftCompressor g_comp;
-static mm::EnvelopeLimiter g_limiter;
-static vcx::Biquad g_hpf_in, g_lpf_anti, g_radio_hp, g_radio_lp;
-static PeakingEq g_eq_chest, g_eq_pres, g_eq_air;
+    float cur_sr = 0.f;
+    float last_formant = 999.f, last_hpf = -1.f;
+    float last_chest = 999.f, last_pres = 999.f, last_air = 999.f;
+    float last_gate = -1.f, last_pitch = -1.f, last_flat_hz = -1.f;
+    bool last_flatten = false;
 
-static constexpr int ECHO_BUF_SIZE = 32768;
-static constexpr int ECHO_BUF_MASK = ECHO_BUF_SIZE - 1;
-static float g_echo_buf[ECHO_BUF_SIZE] = {0};
-static int g_echo_w = 0;
-static double g_mod_phase = 0.0;
-static float g_gain_smooth = 1.0f, g_makeup_smooth = 1.0f;
-static constexpr int MAX_BLOCK = 2048;
-static float g_work[MAX_BLOCK];
+    vcx::VoiceGate voice_gate;
+    mm::SolaPitchShifter sola;
+    mm::FormantEnvShifter formant;
+    mm::ZeroPhaseRobot robot_fx;
+    mm::MegaphoneFx megaphone_fx;
+    mm::TelephoneFx telephone_fx;
+    mm::CaveReverbFx cave_fx;
+    mm::SoftCompressor comp;
+    mm::EnvelopeLimiter limiter;
+    vcx::Biquad hpf_in, lpf_anti, radio_hp, radio_lp;
+    PeakingEq eq_chest, eq_pres, eq_air;
 
-static thread_local bool t_in_dsp = false;
+    float echo_buf[ECHO_BUF_SIZE];
+    int echo_w = 0;
+    double mod_phase = 0.0;
+    float gain_smooth = 1.0f, makeup_smooth = 1.0f;
+    float work[MAX_BLOCK];
 
-static void init_or_update_dsp(float sr, const LiveCfg& c) {
-    if (std::fabs(sr - g_cur_sr) > 1.f) {
-        g_cur_sr = sr;
-        vcx::VoiceGate::Config gc;
-        gc.absMin = c.gate;
-        gc.floorGain = 0.0f;
-        gc.openRatio = 3.0f;
-        gc.closeRatio = 1.8f;
-        gc.holdMs = 160.f;
-        gc.lookaheadMs = 4.f;
-        gc.learnMs = 0.f;
-        gc.maxFloor = 0.015f;
-        g_voice_gate.init(sr, gc);
-        g_sola.init(sr);
-        g_formant.init(sr, 20, 0.6);
-        g_robot_fx.init(sr);
-        g_megaphone_fx.init(sr);
-        g_telephone_fx.init(sr);
-        g_cave_fx.init(sr);
-        g_comp.init(sr, -18.0f, 2.5f);
-        g_limiter.init(sr);
-        g_hpf_in.reset();
-        float lpf_hz = std::fmin(0.44f * sr, (sr > 24000.f) ? 9500.f : 7000.f);
-        g_lpf_anti.lowpass(sr, lpf_hz, 0.7071f);
-        g_eq_chest.reset();
-        g_eq_pres.reset();
-        g_eq_air.reset();
-        g_radio_hp.highpass(sr, 300.f, 0.9f);
-        g_radio_lp.lowpass(sr, 3400.f, 0.9f);
-        std::memset(g_echo_buf, 0, sizeof(g_echo_buf));
-        g_echo_w = 0;
-        g_last_formant = 999.f; g_last_hpf = -1.f;
-        g_last_chest = 999.f; g_last_pres = 999.f; g_last_air = 999.f;
-        g_last_gate = c.gate; g_last_pitch = -1.f; g_last_flat_hz = -1.f;
-    } else if (std::fabs(c.gate - g_last_gate) > 0.0001f) {
-        g_last_gate = c.gate;
-        vcx::VoiceGate::Config gc;
-        gc.absMin = c.gate;
-        gc.floorGain = 0.0f;
-        gc.openRatio = 3.0f;
-        gc.closeRatio = 1.8f;
-        gc.holdMs = 160.f;
-        gc.lookaheadMs = 4.f;
-        gc.learnMs = 0.f;
-        gc.maxFloor = 0.015f;
-        g_voice_gate.init(sr, gc);
+    DspEngine() {
+        std::memset(echo_buf, 0, sizeof(echo_buf));
     }
 
-    if (std::fabs(c.formant_st - g_last_formant) > 0.01f ||
-        std::fabs(c.pitch - g_last_pitch) > 0.005f ||
-        c.flatten != g_last_flatten ||
-        std::fabs(c.flat_hz - g_last_flat_hz) > 0.5f) {
-        bool fc = (c.flatten != g_last_flatten);
-        g_last_formant = c.formant_st;
-        g_last_pitch = c.pitch;
-        g_last_flatten = c.flatten;
-        g_last_flat_hz = c.flat_hz;
-        g_sola.setRatio(c.pitch);
-        if (c.flatten) {
-            g_formant.setSemitones(0.0f);
-        } else {
-            float pitch_st = 12.0f * std::log2(std::max(0.25f, c.pitch));
-            g_formant.setSemitones(c.formant_st - pitch_st);
+    void init_or_update(float sr, const LiveCfg& c) {
+        if (std::fabs(sr - cur_sr) > 1.f) {
+            cur_sr = sr;
+            vcx::VoiceGate::Config gc;
+            gc.absMin = c.gate;
+            gc.floorGain = 0.0f;
+            gc.openRatio = 3.0f;
+            gc.closeRatio = 1.8f;
+            gc.holdMs = 160.f;
+            gc.lookaheadMs = 4.f;
+            gc.learnMs = 0.f;
+            gc.maxFloor = 0.015f;
+            voice_gate.init(sr, gc);
+            sola.init(sr);
+            formant.init(sr, 20, 0.6);
+            robot_fx.init(sr);
+            megaphone_fx.init(sr);
+            telephone_fx.init(sr);
+            cave_fx.init(sr);
+            comp.init(sr, -18.0f, 2.5f);
+            limiter.init(sr);
+            hpf_in.reset();
+            float lpf_hz = std::fmin(0.44f * sr, (sr > 24000.f) ? 9500.f : 7000.f);
+            lpf_anti.lowpass(sr, lpf_hz, 0.7071f);
+            eq_chest.reset();
+            eq_pres.reset();
+            eq_air.reset();
+            radio_hp.highpass(sr, 300.f, 0.9f);
+            radio_lp.lowpass(sr, 3400.f, 0.9f);
+            std::memset(echo_buf, 0, sizeof(echo_buf));
+            echo_w = 0;
+            last_formant = 999.f; last_hpf = -1.f;
+            last_chest = 999.f; last_pres = 999.f; last_air = 999.f;
+            last_gate = c.gate; last_pitch = -1.f; last_flat_hz = -1.f;
+        } else if (std::fabs(c.gate - last_gate) > 0.0001f) {
+            last_gate = c.gate;
+            vcx::VoiceGate::Config gc;
+            gc.absMin = c.gate;
+            gc.floorGain = 0.0f;
+            gc.openRatio = 3.0f;
+            gc.closeRatio = 1.8f;
+            gc.holdMs = 160.f;
+            gc.lookaheadMs = 4.f;
+            gc.learnMs = 0.f;
+            gc.maxFloor = 0.015f;
+            voice_gate.init(sr, gc);
         }
-        if (fc) {
-            if (c.flatten) {
-                g_robot_fx.reset();
-                g_megaphone_fx.reset();
-                g_telephone_fx.reset();
-                g_cave_fx.reset();
+
+        const bool flat = (c.flatten != 0);
+        if (std::fabs(c.formant_st - last_formant) > 0.01f ||
+            std::fabs(c.pitch - last_pitch) > 0.005f ||
+            flat != last_flatten ||
+            std::fabs(c.flat_hz - last_flat_hz) > 0.5f) {
+            bool fc = (flat != last_flatten);
+            last_formant = c.formant_st;
+            last_pitch = c.pitch;
+            last_flatten = flat;
+            last_flat_hz = c.flat_hz;
+            sola.setRatio(c.pitch);
+            if (flat) {
+                formant.setSemitones(0.0f);
             } else {
-                g_sola.reset();
-                g_formant.reset();
+                float pitch_st = 12.0f * std::log2(std::max(0.25f, c.pitch));
+                formant.setSemitones(c.formant_st - pitch_st);
+            }
+            if (fc) {
+                if (flat) {
+                    robot_fx.reset();
+                    megaphone_fx.reset();
+                    telephone_fx.reset();
+                    cave_fx.reset();
+                } else {
+                    sola.reset();
+                    formant.reset();
+                }
             }
         }
+
+        if (std::fabs(c.hpf_hz - last_hpf) > 0.5f) {
+            last_hpf = c.hpf_hz;
+            hpf_in.highpass(sr, c.hpf_hz, 0.7071f);
+        }
+        if (std::fabs(c.chest_db - last_chest) > 0.05f) {
+            last_chest = c.chest_db;
+            eq_chest.set(sr, 210.f, 1.1f, c.chest_db);
+        }
+        if (std::fabs(c.pres_db - last_pres) > 0.05f) {
+            last_pres = c.pres_db;
+            eq_pres.set(sr, 2300.f, 1.0f, c.pres_db);
+        }
+        if (std::fabs(c.air_db - last_air) > 0.05f) {
+            last_air = c.air_db;
+            eq_air.set(sr, 4400.f, 1.2f, c.air_db);
+        }
     }
 
-    if (std::fabs(c.hpf_hz - g_last_hpf) > 0.5f) {
-        g_last_hpf = c.hpf_hz;
-        g_hpf_in.highpass(sr, c.hpf_hz, 0.7071f);
+    void process(void* buffer, size_t byte_count, float sr, const LiveCfg& c) {
+        vcx::ScopedFlushToZero ftz;
+        const float robot = std::min(c.robot, 0.25f);
+        init_or_update(sr, c);
+
+        int16_t* pcm = static_cast<int16_t*>(buffer);
+        size_t total = byte_count / 2;
+        size_t offset = 0;
+
+        while (offset < total) {
+            int n = static_cast<int>(std::min(total - offset, static_cast<size_t>(MAX_BLOCK)));
+            for (int i = 0; i < n; ++i) {
+                gain_smooth += 0.01f * (c.gain - gain_smooth);
+                float x = (static_cast<float>(pcm[offset + i]) / 32768.0f) * gain_smooth;
+                x = hpf_in.process(x);
+                work[i] = voice_gate.process(x);
+            }
+
+            if (c.flatten) {
+                if (c.flat_hz >= 350.f) cave_fx.process(work, n);
+                else if (c.flat_hz >= 250.f) telephone_fx.process(work, n);
+                else if (c.flat_hz >= 150.f) megaphone_fx.process(work, n);
+                else robot_fx.process(work, n);
+            } else {
+                sola.process(work, work, n);
+                formant.process(work, n);
+            }
+
+            int echo_delay = std::max(512, std::min(ECHO_BUF_SIZE - 1, static_cast<int>(sr * 0.22f)));
+            for (int i = 0; i < n; ++i) {
+                float y = lpf_anti.process(eq_air.process(eq_pres.process(eq_chest.process(work[i]))));
+                if (robot > 0.01f) {
+                    mod_phase += 2.0 * 3.14159265358979323846 * 65.0 / sr;
+                    if (mod_phase > 2.0 * 3.14159265358979323846) mod_phase -= 2.0 * 3.14159265358979323846;
+                    float mod = y * static_cast<float>(std::sin(mod_phase)) * 1.4f;
+                    y = y * (1.0f - robot) + mod * robot;
+                }
+                if (c.radio > 0.01f) {
+                    float bp = radio_lp.process(radio_hp.process(y));
+                    float grit = std::tanh(bp * 1.7f) * 0.9f;
+                    y = y * (1.0f - c.radio) + grit * c.radio;
+                }
+                if (c.echo > 0.01f) {
+                    int r_idx = (echo_w - echo_delay) & ECHO_BUF_MASK;
+                    float d = echo_buf[r_idx];
+                    echo_buf[echo_w] = y + d * (0.32f * c.echo + 0.06f);
+                    echo_w = (echo_w + 1) & ECHO_BUF_MASK;
+                    y += d * (c.echo * 0.65f);
+                } else {
+                    echo_buf[echo_w] = 0.0f;
+                    echo_w = (echo_w + 1) & ECHO_BUF_MASK;
+                }
+                y = comp.process(y);
+                makeup_smooth += 0.01f * (c.makeup - makeup_smooth);
+                float out = limiter.process(y * makeup_smooth);
+                int v = static_cast<int>(out * 32767.0f);
+                if (v > 32767) v = 32767;
+                if (v < -32768) v = -32768;
+                pcm[offset + i] = static_cast<int16_t>(v);
+            }
+            offset += n;
+        }
     }
-    if (std::fabs(c.chest_db - g_last_chest) > 0.05f) {
-        g_last_chest = c.chest_db;
-        g_eq_chest.set(sr, 210.f, 1.1f, c.chest_db);
-    }
-    if (std::fabs(c.pres_db - g_last_pres) > 0.05f) {
-        g_last_pres = c.pres_db;
-        g_eq_pres.set(sr, 2300.f, 1.0f, c.pres_db);
-    }
-    if (std::fabs(c.air_db - g_last_air) > 0.05f) {
-        g_last_air = c.air_db;
-        g_eq_air.set(sr, 4400.f, 1.2f, c.air_db);
+};
+
+// Strictly trivial globals (NO static C++ constructors/destructors)
+static pthread_mutex_t g_dsp_mutex = PTHREAD_MUTEX_INITIALIZER;
+static DspEngine* g_engine = nullptr;
+static const SharedCfg* g_shared_cfg = nullptr;
+static LiveCfg g_cached_cfg{};
+static int64_t g_last_cfg_check_ms = 0;
+static float g_last_sr = 16000.f;
+static int g_hooks_installed = 0;
+static thread_local bool t_in_dsp = false;
+
+static int64_t now_ms() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static void maybe_refresh_cfg() {
+    if (!g_shared_cfg) return;
+    int64_t t = now_ms();
+    if (t - g_last_cfg_check_ms < 150) return;
+    g_last_cfg_check_ms = t;
+
+    for (int tries = 0; tries < 4; ++tries) {
+        uint32_t s1 = __atomic_load_n(&g_shared_cfg->seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1U) continue;
+        LiveCfg tmp = g_shared_cfg->cfg;
+        uint32_t s2 = __atomic_load_n(&g_shared_cfg->seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) {
+            g_cached_cfg = tmp;
+            return;
+        }
     }
 }
 
 static void process_pcm16_buffer(void* buffer, size_t byte_count, float real_sr) {
     if (!buffer || byte_count < 2 || byte_count > 131072) return;
-    std::lock_guard<std::mutex> lock(g_dsp_mutex);
-    maybe_reload_cfg();
-    if (!g_cfg.enabled) return;
-
-    vcx::ScopedFlushToZero ftz;
-    const LiveCfg c = g_cfg;
-    const float sr = (real_sr >= 8000.f && real_sr <= 48000.f) ? real_sr : 16000.f;
-    const float robot = std::min(c.robot, 0.25f);
-    init_or_update_dsp(sr, c);
-
-    int16_t* pcm = static_cast<int16_t*>(buffer);
-    size_t total = byte_count / 2;
-    size_t offset = 0;
-
-    while (offset < total) {
-        int n = static_cast<int>(std::min(total - offset, static_cast<size_t>(MAX_BLOCK)));
-        for (int i = 0; i < n; ++i) {
-            g_gain_smooth += 0.01f * (c.gain - g_gain_smooth);
-            float x = (static_cast<float>(pcm[offset + i]) / 32768.0f) * g_gain_smooth;
-            x = g_hpf_in.process(x);
-            g_work[i] = g_voice_gate.process(x);
-        }
-
-        if (c.flatten) {
-            if (c.flat_hz >= 350.f) g_cave_fx.process(g_work, n);
-            else if (c.flat_hz >= 250.f) g_telephone_fx.process(g_work, n);
-            else if (c.flat_hz >= 150.f) g_megaphone_fx.process(g_work, n);
-            else g_robot_fx.process(g_work, n);
-        } else {
-            g_sola.process(g_work, g_work, n);
-            g_formant.process(g_work, n);
-        }
-
-        int echo_delay = std::max(512, std::min(ECHO_BUF_SIZE - 1, static_cast<int>(sr * 0.22f)));
-        for (int i = 0; i < n; ++i) {
-            float y = g_lpf_anti.process(g_eq_air.process(g_eq_pres.process(g_eq_chest.process(g_work[i]))));
-            if (robot > 0.01f) {
-                g_mod_phase += 2.0 * 3.14159265358979323846 * 65.0 / sr;
-                if (g_mod_phase > 2.0 * 3.14159265358979323846) g_mod_phase -= 2.0 * 3.14159265358979323846;
-                float mod = y * static_cast<float>(std::sin(g_mod_phase)) * 1.4f;
-                y = y * (1.0f - robot) + mod * robot;
-            }
-            if (c.radio > 0.01f) {
-                float bp = g_radio_lp.process(g_radio_hp.process(y));
-                float grit = std::tanh(bp * 1.7f) * 0.9f;
-                y = y * (1.0f - c.radio) + grit * c.radio;
-            }
-            if (c.echo > 0.01f) {
-                int r_idx = (g_echo_w - echo_delay) & ECHO_BUF_MASK;
-                float d = g_echo_buf[r_idx];
-                g_echo_buf[g_echo_w] = y + d * (0.32f * c.echo + 0.06f);
-                g_echo_w = (g_echo_w + 1) & ECHO_BUF_MASK;
-                y += d * (c.echo * 0.65f);
-            } else {
-                g_echo_buf[g_echo_w] = 0.0f;
-                g_echo_w = (g_echo_w + 1) & ECHO_BUF_MASK;
-            }
-            y = g_comp.process(y);
-            g_makeup_smooth += 0.01f * (c.makeup - g_makeup_smooth);
-            float out = g_limiter.process(y * g_makeup_smooth);
-            int v = static_cast<int>(out * 32767.0f);
-            if (v > 32767) v = 32767;
-            if (v < -32768) v = -32768;
-            pcm[offset + i] = static_cast<int16_t>(v);
-        }
-        offset += n;
+    pthread_mutex_lock(&g_dsp_mutex);
+    maybe_refresh_cfg();
+    if (!g_cached_cfg.enabled) {
+        pthread_mutex_unlock(&g_dsp_mutex);
+        return;
     }
+    if (!g_engine) {
+        g_engine = new DspEngine();
+    }
+    const float sr = (real_sr >= 8000.f && real_sr <= 48000.f) ? real_sr : 16000.f;
+    g_last_sr = sr;
+    g_engine->process(buffer, byte_count, sr, g_cached_cfg);
+    pthread_mutex_unlock(&g_dsp_mutex);
 }
 
 using AudioRecordReadFn = ssize_t (*)(void* thiz, void* buffer, size_t userSize, bool blocking);
@@ -406,14 +681,13 @@ static AudioRecordReadFn orig_read = nullptr;
 static ObtainBufferTsFn  orig_obtain_ts = nullptr;
 static ObtainBufferMsFn  orig_obtain_ms = nullptr;
 static GetSampleRateFn   fn_get_sr = nullptr;
-static std::atomic<bool> g_hooks_installed{false};
 
 static inline float query_sr(const void* thiz) {
     if (fn_get_sr && thiz) {
         uint32_t sr = fn_get_sr(thiz);
         if (sr >= 8000 && sr <= 48000) return static_cast<float>(sr);
     }
-    return (g_cur_sr >= 8000.f && g_cur_sr <= 48000.f) ? g_cur_sr : 16000.f;
+    return (g_last_sr >= 8000.f && g_last_sr <= 48000.f) ? g_last_sr : 16000.f;
 }
 
 static ssize_t proxy_read(void* thiz, void* buffer, size_t userSize, bool blocking) {
@@ -446,8 +720,8 @@ static int32_t proxy_obtain_ms(void* thiz, AudioRecordBuffer* ab, int32_t wc, si
 }
 
 static void install_hooks() {
-    if (g_hooks_installed.exchange(true)) return;
-    shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
+    if (__atomic_exchange_n(&g_hooks_installed, 1, __ATOMIC_ACQ_REL) != 0) return;
+    if (shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false) != 0) return;
 
 #if defined(__arm__)
     const char* sym_read   = "_ZN7android11AudioRecord4readEPvjb";
@@ -480,7 +754,7 @@ static void install_hooks() {
     if (shadowhook_hook_sym_name("libaudioclient.so", sym_obt_ms,
                                  reinterpret_cast<void*>(proxy_obtain_ms),
                                  reinterpret_cast<void**>(&orig_obtain_ms))) count++;
-    LOGI("Global hooks installed in libaudioclient.so: %d", count);
+    LOGI("v2 safe hooks installed: %d", count);
 }
 
 class VCRexxZygiskModule : public zygisk::ModuleBase {
@@ -496,13 +770,13 @@ class VCRexxZygiskModule : public zygisk::ModuleBase {
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs* args) override {
-        if (!args || !args->nice_name) {
+        if (!args || !args->nice_name || !args->app_data_dir) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
-        // Only hook normal user apps (uid >= 10000)
-        int uid = args->uid % 100000;
-        if (uid < 10000) {
+        // Strictly normal user apps ONLY (skips system, audioserver, isolated/WebView 90000+)
+        int app_id = args->uid % 100000;
+        if (app_id < 10000 || app_id > 19999) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -516,17 +790,41 @@ class VCRexxZygiskModule : public zygisk::ModuleBase {
         base_pkg[sizeof(base_pkg) - 1] = '\0';
         env_->ReleaseStringUTFChars(args->nice_name, raw_name);
 
-        // Strip :subprocess suffix if present
         char* colon = std::strchr(base_pkg, ':');
         if (colon) *colon = '\0';
 
-        if (is_critical_process(base_pkg) || is_user_denied(base_pkg)) {
+        if (is_critical_process(base_pkg)) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
-        if (access(CFG_PATH, R_OK) != 0) {
+
+        // Ask root companion (zero sepolicy.rule needed!)
+        int sock = api_->connectCompanion();
+        if (sock < 0) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
+        }
+        uint32_t len = static_cast<uint32_t>(std::strlen(base_pkg));
+        CompanionReply rep{};
+        int shm_fd = -1;
+        bool ok = write_all(sock, &len, sizeof(len)) &&
+                  write_all(sock, base_pkg, len) &&
+                  recv_reply_with_fd(sock, &rep, &shm_fd);
+        close(sock);
+
+        if (!ok || rep.allow == 0) {
+            if (shm_fd >= 0) close(shm_fd);
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+
+        g_cached_cfg = rep.cfg;
+        if (shm_fd >= 0) {
+            void* p = mmap(nullptr, sizeof(SharedCfg), PROT_READ, MAP_SHARED, shm_fd, 0);
+            if (p != MAP_FAILED) {
+                g_shared_cfg = static_cast<const SharedCfg*>(p);
+            }
+            close(shm_fd);
         }
         should_hook_ = true;
     }
@@ -545,3 +843,4 @@ class VCRexxZygiskModule : public zygisk::ModuleBase {
 }  // namespace
 
 REGISTER_ZYGISK_MODULE(VCRexxZygiskModule)
+REGISTER_ZYGISK_COMPANION(companion_handler)

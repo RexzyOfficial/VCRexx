@@ -1,6 +1,6 @@
 id=vcrexx_global
 name=VCRexx Global Voice Changer
-version=1.0.0
-versionCode=1
+version=v2.0.0-safe
+versionCode=2
 author=RexzyOfficial
-description=Global real-time voice changer (32-bit + 64-bit) using VCRexx hybrid DSP engine. Syncs live presets from VCRexx app via /dev/vcrexx/cfg.
+description=Safe Zygisk Global voice changer (32-bit & 64-bit). Zero sepolicy rules, companion memfd sync, lazy DSP, standby kill-switch.

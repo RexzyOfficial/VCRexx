@@ -1,17 +1,17 @@
 #!/system/bin/sh
-# Sync VCRexx app SharedPreferences -> /dev/vcrexx/cfg (read-only for apps)
-# Zero root needed inside VCRexx app; works with existing VCRexx APK.
+# Sync VCRexx app SharedPreferences -> /data/adb/vcrexx/cfg
+# Read by Zygisk Companion process (zero sepolicy.rule, zero /dev/vcrexx).
 
 while [ "$(getprop sys.boot_completed)" != "1" ]; do
   sleep 2
 done
 
-CFG="/dev/vcrexx/cfg"
-TMP="/dev/vcrexx/.cfg.tmp"
-DENY_SRC="/data/adb/vcrexx/deny.txt"
-DENY_DST="/dev/vcrexx/deny.txt"
+mkdir -p /data/adb/vcrexx
+chmod 0700 /data/adb/vcrexx
+
+CFG="/data/adb/vcrexx/cfg"
+TMP="/data/adb/vcrexx/.cfg.tmp"
 LAST_HASH=""
-LAST_DENY=""
 PREF=""
 
 find_pref() {
@@ -76,23 +76,10 @@ sync_cfg() {
     "$enabled" "$pitch" "$fmt" "$hpf" "$chest" "$pres" "$air" \
     "$robot" "$radio" "$echo" "$gain" "$makeup" "$gate_lin" "$flat" "$flat_hz" > "$TMP"
   chmod 0644 "$TMP"
-  chcon u:object_r:vcrexx_shm:s0 "$TMP" 2>/dev/null || true
   mv -f "$TMP" "$CFG"
-}
-
-sync_deny() {
-  [ ! -f "$DENY_SRC" ] && return
-  local dh
-  dh=$(cksum "$DENY_SRC" 2>/dev/null)
-  [ "$dh" = "$LAST_DENY" ] && return
-  LAST_DENY="$dh"
-  cp -f "$DENY_SRC" "$DENY_DST"
-  chmod 0644 "$DENY_DST"
-  chcon u:object_r:vcrexx_shm:s0 "$DENY_DST" 2>/dev/null || true
 }
 
 while true; do
   sync_cfg
-  sync_deny
   sleep 2
 done
